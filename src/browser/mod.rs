@@ -1342,12 +1342,27 @@ impl BrowserWindow {
 
                     menu.append(&gtk::SeparatorMenuItem::new());
 
-                    let item_lang = gtk::MenuItem::with_label(lang.switch_language());
-                    let proxy_c = self.proxy.clone();
-                    let target_code = if lang.is_rtl() { "en" } else { "ar" };
-                    item_lang.connect_activate(move |_| {
-                        let _ = proxy_c.send_event(BrowserEvent::SetLanguage(target_code.into()));
-                    });
+                    let lang_submenu = gtk::Menu::new();
+                    for candidate in [
+                        crate::i18n::Language::English,
+                        crate::i18n::Language::Indonesian,
+                        crate::i18n::Language::Javanese,
+                    ] {
+                        let label = if candidate == lang {
+                            format!("✓ {}", candidate.display_name())
+                        } else {
+                            format!("   {}", candidate.display_name())
+                        };
+                        let sub_item = gtk::MenuItem::with_label(&label);
+                        let proxy_c = self.proxy.clone();
+                        let code = candidate.code();
+                        sub_item.connect_activate(move |_| {
+                            let _ = proxy_c.send_event(BrowserEvent::SetLanguage(code.into()));
+                        });
+                        lang_submenu.append(&sub_item);
+                    }
+                    let item_lang = gtk::MenuItem::with_label(lang.language_menu());
+                    item_lang.set_submenu(Some(&lang_submenu));
                     menu.append(&item_lang);
 
                     let item_settings = gtk::MenuItem::with_label(lang.settings());
@@ -1478,8 +1493,7 @@ impl BrowserWindow {
                         (s.is_enabled(), s.get_blocked_count())
                     };
 
-                    let shield_title = if lang.is_rtl() { "درع الحماية والخصوصية" } else { "Shield Protection" };
-                    let item_status = gtk::CheckMenuItem::with_label(shield_title);
+                    let item_status = gtk::CheckMenuItem::with_label(lang.shield_protection());
                     item_status.set_active(enabled);
                     let proxy_c = self.proxy.clone();
                     item_status.connect_toggled(move |item| {
@@ -1487,19 +1501,14 @@ impl BrowserWindow {
                     });
                     menu.append(&item_status);
 
-                    let count_label = if lang.is_rtl() {
-                        format!("العناصر المحجوبة: {}", count)
-                    } else {
-                        format!("Trackers & Ads Blocked: {}", count)
-                    };
+                    let count_label = lang.shield_blocked_count(count);
                     let item_count = gtk::MenuItem::with_label(&count_label);
                     item_count.set_sensitive(false);
                     menu.append(&item_count);
 
                     menu.append(&gtk::SeparatorMenuItem::new());
 
-                    let settings_label = if lang.is_rtl() { "فتح إعدادات الدرع والقواعد" } else { "Open Shield Settings" };
-                    let item_settings = gtk::MenuItem::with_label(settings_label);
+                    let item_settings = gtk::MenuItem::with_label(lang.open_shield_settings());
                     let proxy_c = self.proxy.clone();
                     item_settings.connect_activate(move |_| {
                         let _ = proxy_c.send_event(BrowserEvent::Navigate("golek://settings".into()));
@@ -1810,9 +1819,9 @@ mod tests {
             BrowserWindow::resolve_url("rust programming"),
             "https://www.google.com/search?q=rust%20programming"
         );
-        let arabic_res = BrowserWindow::resolve_url("متصفح جوليك");
-        assert!(arabic_res.starts_with("https://www.google.com/search?q="));
-        assert!(arabic_res.contains("%D9%85%D8%AA%D8%B5%D9%81%D8%AD"));
+        let unicode_res = BrowserWindow::resolve_url("peramban golek — warta anyar");
+        assert!(unicode_res.starts_with("https://www.google.com/search?q="));
+        assert!(unicode_res.contains("peramban%20golek"));
 
         let symbol_res = BrowserWindow::resolve_url("c++ & rust #code");
         // Verify # and & are percent-encoded

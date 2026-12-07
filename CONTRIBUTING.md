@@ -40,7 +40,7 @@ cargo run
 ## Architectural Guidelines
 
 1. **Memory Safety**: No `unsafe` blocks without formal safety documentation.
-2. **BiDi Parity**: All new UI components must use CSS logical properties (`margin-inline-start`, `inset-inline`, etc.) and test both Arabic (RTL) and English (LTR).
+2. **Internationalization & LTR Layout**: All UI components must follow standard international Left-to-Right (`ltr`) layout alignment and provide translations for English (`en`), Bahasa Indonesia (`id`), and Basa Jawa (`jv`).
 3. **Shield Performance**: Adblock rule matching in `src/shield/` must remain zero-allocation on common paths.
 
 ## Pull Request Workflow

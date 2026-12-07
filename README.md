@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Golek Browser</b> — Ultra-fast, lightweight, memory-safe, privacy-respecting native desktop web browser engineered in <b>Rust</b>.<br>
-  Peramban web desktop natif yang sangat cepat, ringan, aman terhadap memori, dan menjaga privasi, dibangun dengan bahasa pemrograman <b>Rust</b> serta mendukung lokalisasi antarmuka Bahasa Arab (BiDi RTL) dan Bahasa Inggris (LTR).
+  Peramban web desktop natif yang sangat cepat, ringan, aman terhadap memori, dan menjaga privasi, dibangun dengan bahasa pemrograman <b>Rust</b> serta mendukung lokalisasi antarmuka Bahasa Inggris, Bahasa Indonesia, dan Basa Jawa dengan tata letak internasional (LTR).
 </p>
 
 <p align="center">
@@ -45,7 +45,7 @@
 - **Chrome CSD & Tab Strip (Bilah Jendela & Tab Modern):** Client-Side Decorations (CSD) presisi tinggi, dukungan drag jendela penuh, pin tab, duplikasi tab, pengurutan tab, serta pemulihan tab tertutup (`Ctrl+Shift+T`).
 - **SQLite Storage Engine (Mesin Penyimpanan Lokal SQLite WAL):** SQLite tertanam dengan Write-Ahead Logging untuk riwayat, markah (bookmarks), dan pelacakan unduhan yang cepat.
 - **1-Click Browser Data Migration (Migrasi Data Sekali Klik):** Impor profil secara mudah dari Google Chrome, Brave, Mozilla Firefox, Microsoft Edge, dan Chromium.
-- **Pure BiDi RTL/LTR Symmetry (Dukungan Penuh BiDi Arab & Inggris):** Dibangun dengan properti logis CSS, isolasi arah pada URL dan path berkas, serta simetri tata letak RTL/LTR tanpa cacat.
+- **Trilingual Localization & International Layout (Inggris, Indonesia & Jawa):** Mendukung Bahasa Inggris (`en`), Bahasa Indonesia (`id`), dan Basa Jawa (`jv`) dengan tata letak internasional kiri-ke-kanan (`ltr`) yang konsisten dan bersih.
 - **Built-in Internal Pages (Halaman Sistem Bawaan):** Protokol khusus `golek://`:
   - `golek://newtab` — Dasbor bersih dengan jam langsung, pintasan pilihan, dan telemetri Shield.
   - `golek://history` — Pencarian dan pengelolaan riwayat penjelajahan dengan hapus sekali klik.
@@ -65,7 +65,7 @@
 | **Waktu Startup Dingin** | **< 120 ms** | ~850 ms | ~1,800 ms |
 | **Keamanan Memori** | **100% Rust Ownership** | C++ (risiko UAF) | Node.js + V8 |
 | **Mesin Adblock** | **Brave adblock-rust** | Perlu ekstensi | Perlu ekstensi |
-| **BiDi Arab / Inggris** | **Native BiDi Isolated** | Generik | Generik |
+| **Lokalisasi Antarmuka** | **Inggris / Indonesia / Jawa (LTR)** | Generik | Generik |
 
 > **Catatan Metodologi Pengukuran:** Angka di atas diukur secara lokal di lingkungan pengujian Linux (Fedora/GNOME x86_64, memori diam pada satu tab kosong melalui Resident Set Size, dan ukuran biner terkompilasi rilis yang telah di-strip). Hasil aktual dapat bervariasi tergantung perangkat keras, distribusi Linux, dan versi pustaka WebKitGTK yang terpasang.
 
@@ -77,7 +77,7 @@
 flowchart TD
     subgraph UI["Native GTK3 / CSD Host Process"]
         A[Client-Side Decorations Window] --> B[TabStrip & Omnibox Controller]
-        B --> C[BiDi Layout & Direction Isolator]
+        B --> C[Multilingual LTR UI Controller]
     end
 
     subgraph Core["Browser Core (Rust Engine)"]
@@ -132,7 +132,7 @@ golek/
 │   │   ├── mod.rs        # Dispatcher IPC, penjaga origin keamanan & navigasi
 │   │   └── tab.rs        # TabManager, pin, pengurutan & cache tab tertutup
 │   ├── config/           # Konfigurasi pengguna & penyimpanan JSON persisten
-│   ├── i18n.rs           # Mesin lokalisasi dwibahasa & helper CLDR
+│   ├── i18n.rs           # Mesin lokalisasi 3 bahasa (Inggris, Indonesia, Jawa)
 │   ├── importer/         # Migrasi profil peramban (Chrome, Brave, Firefox, Edge)
 │   ├── protocol/         # Renderer halaman internal (protokol golek://)
 │   ├── shield/           # Mesin Golek Shield & pembaru filter latar belakang

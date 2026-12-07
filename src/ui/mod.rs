@@ -1,5 +1,5 @@
 pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
-<html lang="en">
+<html lang="en" dir="ltr">
 <head>
 <meta charset="utf-8">
 <style>
@@ -31,6 +31,8 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
     color: var(--text-primary);
     font-family: var(--font);
     font-size: 13px;
+    direction: ltr;
+    text-align: left;
     overflow: hidden;
     height: 82px;
     display: flex;
@@ -286,11 +288,6 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
     fill: currentColor;
   }
 
-  html[dir="rtl"] #back-btn svg,
-  html[dir="rtl"] #forward-btn svg {
-    transform: scaleX(-1);
-  }
-
   .icon-btn.ai-btn {
     color: #c084fc;
     transition: color 0.15s, background 0.15s, transform 0.15s;
@@ -361,11 +358,6 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
 
   .address-input::placeholder {
     color: var(--text-secondary);
-  }
-
-  html[dir="rtl"] .address-input::placeholder {
-    direction: rtl;
-    text-align: right;
   }
 
   .bookmark-btn {
@@ -512,6 +504,75 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
   </div>
 
 <script>
+  let currentLang = 'en';
+
+  const UI_STRINGS = {
+    en: {
+      newTab: 'New Tab (Ctrl+T)',
+      closeTab: 'Close Tab',
+      minimize: 'Minimize',
+      maximize: 'Maximize',
+      restore: 'Restore',
+      closeWin: 'Close',
+      back: 'Click to go back (Alt+Left)',
+      forward: 'Click to go forward (Alt+Right)',
+      reload: 'Reload this page (Ctrl+R / F5)',
+      home: 'Open Home Page',
+      placeholder: 'Search with Google or enter web address...',
+      bookmark: 'Bookmark this tab',
+      shield: 'Golek Privacy Shield',
+      gemini: 'Gemini AI Copilot',
+      profile: 'Google Account & Gmail',
+      menu: 'Golek Menu',
+      secure: 'Connection is secure',
+      insecure: 'Connection is not secure'
+    },
+    id: {
+      newTab: 'Tab Baru (Ctrl+T)',
+      closeTab: 'Tutup Tab',
+      minimize: 'Perkecil',
+      maximize: 'Perbesar',
+      restore: 'Pulihkan Ukuran',
+      closeWin: 'Tutup',
+      back: 'Kembali ke halaman sebelumnya (Alt+Kiri)',
+      forward: 'Maju ke halaman berikutnya (Alt+Kanan)',
+      reload: 'Muat ulang halaman ini (Ctrl+R / F5)',
+      home: 'Buka Halaman Utama',
+      placeholder: 'Cari dengan Google atau masukkan alamat web...',
+      bookmark: 'Simpan ke Markah',
+      shield: 'Perlindungan Privasi Golek Shield',
+      gemini: 'Asisten AI Gemini',
+      profile: 'Akun Google & Gmail',
+      menu: 'Menu Golek',
+      secure: 'Koneksi aman dan terenkripsi',
+      insecure: 'Koneksi tidak aman'
+    },
+    jv: {
+      newTab: 'Tab Anyar (Ctrl+T)',
+      closeTab: 'Tutup Tab',
+      minimize: 'Cilikake',
+      maximize: 'Gedhekake',
+      restore: 'Balekake Ukuran',
+      closeWin: 'Tutup',
+      back: 'Balik menyang kaca sadurunge (Alt+Kiwa)',
+      forward: 'Maju menyang kaca sabanjure (Alt+Tengen)',
+      reload: 'Muat ulang kaca iki (Ctrl+R / F5)',
+      home: 'Bukak Kaca Utama',
+      placeholder: 'Goleki nganggo Google utawa lebokake alamat web...',
+      bookmark: 'Simpen menyang Tetenger',
+      shield: 'Pangayoman Privasi Golek Shield',
+      gemini: 'Asisten AI Gemini',
+      profile: 'Akun Google & Gmail',
+      menu: 'Menu Golek',
+      secure: 'Sambungan aman lan dienkripsi',
+      insecure: 'Sambungan ora aman'
+    }
+  };
+
+  function t() {
+    return UI_STRINGS[currentLang] || UI_STRINGS.en;
+  }
+
   let tabsState = [
     { id: 1, title: 'New Tab', url: 'golek://newtab', active: true, pinned: false }
   ];
@@ -530,15 +591,10 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
     if (!maxBtn) return;
     const iconMax = maxBtn.querySelector('.icon-max');
     const iconRestore = maxBtn.querySelector('.icon-restore');
-    const isAr = document.documentElement.getAttribute('dir') === 'rtl';
     if (iconMax && iconRestore) {
       iconMax.style.display = isMaximized ? 'none' : 'block';
       iconRestore.style.display = isMaximized ? 'block' : 'none';
-      if (isAr) {
-        maxBtn.title = isMaximized ? 'استعادة الحجم' : 'تكبير النافذة';
-      } else {
-        maxBtn.title = isMaximized ? 'Restore' : 'Maximize';
-      }
+      maxBtn.title = isMaximized ? t().restore : t().maximize;
     }
   }
 
@@ -550,8 +606,6 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
     // Remove existing tabs
     const oldTabs = tabsContainer.querySelectorAll('.tab');
     oldTabs.forEach(t => t.remove());
-
-    const isAr = document.documentElement.getAttribute('dir') === 'rtl';
 
     tabsState.forEach(tab => {
       const tabEl = document.createElement('div');
@@ -622,7 +676,7 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
 
       const closeEl = document.createElement('div');
       closeEl.className = 'tab-close';
-      closeEl.title = isAr ? 'إغلاق علامة التبويب' : 'Close Tab';
+      closeEl.title = t().closeTab;
       closeEl.innerHTML = '<svg width="8" height="8" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg>';
       closeEl.onclick = (e) => {
         e.stopPropagation();
@@ -641,8 +695,7 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
   const tabsContainer = document.getElementById('tabs-container');
   if (tabsContainer) {
     tabsContainer.addEventListener('wheel', (e) => {
-      const isRtl = document.documentElement.getAttribute('dir') === 'rtl';
-      const delta = e.deltaX !== 0 ? e.deltaX : (e.deltaY * (isRtl ? -1 : 1));
+      const delta = e.deltaX !== 0 ? e.deltaX : e.deltaY;
       if (delta !== 0) {
         e.preventDefault();
         tabsContainer.scrollLeft += delta;
@@ -771,14 +824,49 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
     if (state.is_bookmarked !== undefined) {
       document.getElementById('bookmark-btn').classList.toggle('active', state.is_bookmarked);
     }
+    if (state.language !== undefined) {
+      currentLang = UI_STRINGS[state.language] ? state.language : 'en';
+      document.documentElement.lang = currentLang;
+      document.documentElement.dir = 'ltr';
+
+      const dict = t();
+      const newTabBtn = document.getElementById('new-tab-btn');
+      if (newTabBtn) newTabBtn.title = dict.newTab;
+      const winMin = document.getElementById('win-min');
+      if (winMin) winMin.title = dict.minimize;
+      const winClose = document.getElementById('win-close');
+      if (winClose) winClose.title = dict.closeWin;
+      const backBtn = document.getElementById('back-btn');
+      if (backBtn) backBtn.title = dict.back;
+      const forwardBtn = document.getElementById('forward-btn');
+      if (forwardBtn) forwardBtn.title = dict.forward;
+      const reloadBtn = document.getElementById('reload-btn');
+      if (reloadBtn) reloadBtn.title = dict.reload;
+      const homeBtn = document.getElementById('home-btn');
+      if (homeBtn) homeBtn.title = dict.home;
+      const addressInput = document.getElementById('address-input');
+      if (addressInput) addressInput.placeholder = dict.placeholder;
+      const bookmarkBtn = document.getElementById('bookmark-btn');
+      if (bookmarkBtn) bookmarkBtn.title = dict.bookmark;
+      const shieldBtn = document.getElementById('shield-btn');
+      if (shieldBtn) shieldBtn.title = dict.shield;
+      const geminiBtn = document.getElementById('gemini-btn');
+      if (geminiBtn) geminiBtn.title = dict.gemini;
+      const profileBtn = document.getElementById('profile-btn');
+      if (profileBtn) profileBtn.title = dict.profile;
+      const menuBtn = document.getElementById('menu-btn');
+      if (menuBtn) menuBtn.title = dict.menu;
+      const maxBtn = document.getElementById('win-max');
+      if (maxBtn) {
+        const isMax = maxBtn.querySelector('.icon-restore')?.style.display === 'block';
+        updateMaximizeState(isMax);
+      }
+    }
     if (state.is_secure !== undefined) {
       const lockEl = document.querySelector('.address-lock');
       if (lockEl) {
         lockEl.classList.toggle('insecure', !state.is_secure);
-        const isAr = (state.language === 'ar') || (document.documentElement.lang === 'ar');
-        lockEl.title = state.is_secure
-          ? (isAr ? 'الاتصال آمن ومشفر' : 'Connection is secure')
-          : (isAr ? 'الاتصال غير آمن وغير مشفر' : 'Connection is not secure');
+        lockEl.title = state.is_secure ? t().secure : t().insecure;
       }
     }
     if (state.decorations_enabled !== undefined || state.show_window_controls !== undefined) {
@@ -795,43 +883,6 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
     }
     if (state.is_maximized !== undefined) {
       updateMaximizeState(state.is_maximized);
-    }
-    if (state.language !== undefined) {
-      const isAr = state.language === 'ar';
-      document.documentElement.lang = isAr ? 'ar' : 'en';
-      document.documentElement.dir = isAr ? 'rtl' : 'ltr';
-      
-      const newTabBtn = document.getElementById('new-tab-btn');
-      if (newTabBtn) newTabBtn.title = isAr ? 'علامة تبويب جديدة' : 'New Tab (Ctrl+T)';
-      const winMin = document.getElementById('win-min');
-      if (winMin) winMin.title = isAr ? 'تصغير النافذة' : 'Minimize';
-      const winClose = document.getElementById('win-close');
-      if (winClose) winClose.title = isAr ? 'إغلاق النافذة' : 'Close';
-      const backBtn = document.getElementById('back-btn');
-      if (backBtn) backBtn.title = isAr ? 'الرجوع للصفحة السابقة' : 'Click to go back (Alt+Left)';
-      const forwardBtn = document.getElementById('forward-btn');
-      if (forwardBtn) forwardBtn.title = isAr ? 'التقدم للصفحة التالية' : 'Click to go forward (Alt+Right)';
-      const reloadBtn = document.getElementById('reload-btn');
-      if (reloadBtn) reloadBtn.title = isAr ? 'إعادة تحميل الصفحة' : 'Reload this page (Ctrl+R / F5)';
-      const homeBtn = document.getElementById('home-btn');
-      if (homeBtn) homeBtn.title = isAr ? 'الصفحة الرئيسية' : 'Open Home Page';
-      const addressInput = document.getElementById('address-input');
-      if (addressInput) addressInput.placeholder = isAr ? 'ابحث باستخدام Google أو أدخل رابط موقع...' : 'Search with Google or enter web address...';
-      const bookmarkBtn = document.getElementById('bookmark-btn');
-      if (bookmarkBtn) bookmarkBtn.title = isAr ? 'إضافة إلى المفضلة' : 'Bookmark this tab';
-      const shieldBtn = document.getElementById('shield-btn');
-      if (shieldBtn) shieldBtn.title = isAr ? 'درع Golek لحجب الإعلانات والمتتبعات' : 'Golek Privacy Shield';
-      const geminiBtn = document.getElementById('gemini-btn');
-      if (geminiBtn) geminiBtn.title = isAr ? 'مساعد Gemini الذكي' : 'Gemini AI Copilot';
-      const profileBtn = document.getElementById('profile-btn');
-      if (profileBtn) profileBtn.title = isAr ? 'حساب Google و Gmail' : 'Google Account & Gmail';
-      const menuBtn = document.getElementById('menu-btn');
-      if (menuBtn) menuBtn.title = isAr ? 'قائمة Golek' : 'Golek Menu';
-      const maxBtn = document.getElementById('win-max');
-      if (maxBtn) {
-        const isMax = maxBtn.querySelector('.icon-restore')?.style.display === 'block';
-        updateMaximizeState(isMax);
-      }
     }
     if (state.tabs) {
       tabsState = state.tabs;

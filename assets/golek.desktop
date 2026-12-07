@@ -2,11 +2,14 @@
 Version=1.0
 Type=Application
 Name=Golek Browser
-Name[ar]=متصفح جوليك
+Name[id]=Peramban Golek
+Name[jv]=Peramban Golek
 GenericName=Web Browser
-GenericName[ar]=متصفح الويب
+GenericName[id]=Peramban Web
+GenericName[jv]=Peramban Web
 Comment=Ultra-fast, privacy-first desktop web browser engineered in Rust
-Comment[ar]=متصفح ويب فائق السرعة مبني بلغة رست مع حماية متقدمة للخصوصية
+Comment[id]=Peramban web desktop super cepat berbasis Rust dengan perlindungan privasi tingkat lanjut
+Comment[jv]=Peramban web desktop super cepet adhedhasar Rust kanthi pangayoman privasi tingkat dhuwur
 Exec=golek %u
 Icon=golek
 Terminal=false

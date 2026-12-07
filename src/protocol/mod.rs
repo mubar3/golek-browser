@@ -45,27 +45,32 @@ impl InternalPages {
         let bw_saved = ((blocked_total as f64) * 0.08).round() as u64;
         let time_saved = ((blocked_total as f64) * 0.04).round() as u64;
 
-        let is_ar = lang.is_rtl();
         let dir = lang.direction();
         let lang_code = lang.code();
 
-        let (greetings_title, search_placeholder, ads_label, bw_label, time_label, migration_title, migration_desc, import_chrome_btn, import_brave_btn, _shortcuts_heading) = if is_ar {
-            (
-                "أهلاً بك في Golek",
-                "ابحث باستخدام Google أو اسأل Gemini الذكي...",
-                "عنصر ضار محجوب",
-                "ميجابايت تم توفيرها",
-                "ثانية تم توفيرها",
-                "استيراد الإشارات وسجل التصفح بنقرة واحدة",
-                "انقل بياناتك ومفضلاتك من متصفحك السابق مباشرة إلى Golek.",
-                "استيراد Chrome",
-                "استيراد Brave",
-                "المواقع الأكثر زيارة"
-            )
-        } else {
-            (
+        let (
+            greetings_title,
+            search_placeholder,
+            gemini_placeholder,
+            ads_label,
+            bw_label,
+            time_label,
+            migration_title,
+            migration_desc,
+            import_chrome_btn,
+            import_brave_btn,
+            toast_importing_prefix,
+            toast_success_1,
+            toast_success_2,
+            toast_success_3,
+            toast_fail_prefix,
+            toast_fail_default,
+            date_locales_js,
+        ) = match lang {
+            Language::English => (
                 "Welcome to Golek",
                 "Search with Google or ask Gemini AI...",
+                "Ask Gemini AI anything...",
                 "Trackers & Ads Blocked",
                 "Bandwidth Saved",
                 "Estimated Time Saved",
@@ -73,8 +78,52 @@ impl InternalPages {
                 "Import your bookmarks and history from your previous browser into Golek.",
                 "Import Chrome",
                 "Import Brave",
-                "Frequently Visited"
-            )
+                "Importing data from ",
+                "Successfully imported ",
+                " bookmarks and ",
+                " history entries from ",
+                "Failed to import from ",
+                "Profile not found",
+                "['en-US']",
+            ),
+            Language::Indonesian => (
+                "Selamat Datang di Golek",
+                "Cari dengan Google atau tanya Gemini AI...",
+                "Tanyakan apa saja ke Gemini AI...",
+                "Pelacak & Iklan Diblokir",
+                "Kuota Data Dihemat",
+                "Estimasi Waktu Dihemat",
+                "Migrasi Data Peramban Sekali Klik",
+                "Impor markah dan riwayat penjelajahan dari peramban lama Anda langsung ke Golek.",
+                "Impor Chrome",
+                "Impor Brave",
+                "Mengimpor data dari ",
+                "Berhasil mengimpor ",
+                " markah dan ",
+                " riwayat dari ",
+                "Gagal mengimpor dari ",
+                "Profil tidak ditemukan",
+                "['id-ID', 'en-US']",
+            ),
+            Language::Javanese => (
+                "Sugeng Rawuh ing Golek",
+                "Goleki nganggo Google utawa takon Gemini AI...",
+                "Takon apa wae marang Gemini AI...",
+                "Pelacak & Iklan Diblokir",
+                "Data sing Diirit",
+                "Wektu sing Diirit",
+                "Migrasi Data Peramban Sak Klik",
+                "Impor tetenger lan riwayat jelajah saka peramban lawas langsung menyang Golek.",
+                "Impor Chrome",
+                "Impor Brave",
+                "Ngimpor data saka ",
+                "Kasil ngimpor ",
+                " tetenger lan ",
+                " riwayat saka ",
+                "Gagal ngimpor saka ",
+                "Profil ora ditemokake",
+                "['jv-ID', 'id-ID', 'en-US']",
+            ),
         };
 
         format!(
@@ -83,7 +132,7 @@ impl InternalPages {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Golek Browser 2027</title>
+<title>Golek Browser</title>
 <style>
   :root {{
     --bg-deep: #0a0b0e;
@@ -95,7 +144,7 @@ impl InternalPages {
     --accent-gemini: #a855f7;
     --text-primary: #f8fafc;
     --text-secondary: #94a3b8;
-    --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Inter", "Cairo", "Tajawal", sans-serif;
+    --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Inter", sans-serif;
   }}
 
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
@@ -108,6 +157,8 @@ impl InternalPages {
       radial-gradient(at 50% 50%, rgba(15, 17, 23, 0.95) 0px, var(--bg-deep) 100%);
     color: var(--text-primary);
     font-family: var(--font);
+    direction: ltr;
+    text-align: left;
     min-height: 100vh;
     display: flex;
     flex-direction: column;
@@ -247,6 +298,8 @@ impl InternalPages {
     color: var(--text-primary);
     font-size: 15px;
     font-family: inherit;
+    direction: ltr;
+    text-align: left;
   }}
 
   .search-input::placeholder {{
@@ -350,7 +403,7 @@ impl InternalPages {
     fill: currentColor;
   }}
 
-  /* Curated 2027 Bookmarks & Shortcuts Grid */
+  /* Curated Bookmarks & Shortcuts Grid */
   .shortcuts-grid {{
     width: 100%;
     max-width: 660px;
@@ -549,11 +602,11 @@ impl InternalPages {
 
   <!-- Status Notification Toast -->
   <div class="status-toast" id="toast">
-    <span id="toast-text">Importing data...</span>
+    <span id="toast-text">...</span>
   </div>
 
   <script{nonce_attr}>
-    // Bulletproof Multi-Layer IPC Bridge
+    // Multi-Layer IPC Bridge
     function sendIpc(action, data) {{
       const payload = JSON.stringify({{ action: action, token: "{token}", ...(data || {{}}) }});
       if (window.ipc && typeof window.ipc.postMessage === 'function') {{
@@ -564,7 +617,6 @@ impl InternalPages {
         window.webkit.messageHandlers.ipc.postMessage(payload);
         return;
       }}
-      // Fallback via location cancellation
       window.location.href = 'golek-action://' + encodeURIComponent(payload);
     }}
 
@@ -575,9 +627,9 @@ impl InternalPages {
       const mins = String(now.getMinutes()).padStart(2, '0');
       document.getElementById('live-clock').textContent = hours + ':' + mins;
 
-      const locale = '{lang_code}' === 'ar' ? 'ar-EG' : 'en-US';
+      const locales = {date_locales_js};
       const opts = {{ weekday: 'long', month: 'short', day: 'numeric' }};
-      document.getElementById('live-date').textContent = now.toLocaleDateString(locale, opts);
+      document.getElementById('live-date').textContent = now.toLocaleDateString(locales, opts);
     }}
     setInterval(updateClock, 1000);
     updateClock();
@@ -591,7 +643,7 @@ impl InternalPages {
       geminiMode = !geminiMode;
       toggle.classList.toggle('active', geminiMode);
       if (geminiMode) {{
-        input.placeholder = '{lang_code}' === 'ar' ? 'اسأل Gemini AI عن أي شيء...' : 'Ask Gemini AI anything...';
+        input.placeholder = '{gemini_placeholder}';
       }} else {{
         input.placeholder = '{search_placeholder}';
       }}
@@ -621,7 +673,7 @@ impl InternalPages {
 
     function triggerImport(browser) {{
       const displayName = browserNames[browser] || browser;
-      const msg = '{lang_code}' === 'ar' ? 'جاري استيراد البيانات من ' + displayName + '...' : 'Importing data from ' + displayName + '...';
+      const msg = '{toast_importing_prefix}' + displayName + '...';
       showToast(msg);
       sendIpc('import_data', {{ target: browser }});
     }}
@@ -636,14 +688,10 @@ impl InternalPages {
     window.golekOnImportFinished = function(summary) {{
       const displayName = browserNames[summary.browser_name] || summary.browser_name;
       if (summary.success) {{
-        const msg = '{lang_code}' === 'ar' 
-          ? 'تم بنجاح استيراد ' + summary.bookmarks_imported + ' مفضلة و ' + summary.history_imported + ' رابط من ' + displayName
-          : 'Successfully imported ' + summary.bookmarks_imported + ' bookmarks and ' + summary.history_imported + ' history entries from ' + displayName;
+        const msg = '{toast_success_1}' + summary.bookmarks_imported + '{toast_success_2}' + summary.history_imported + '{toast_success_3}' + displayName;
         showToast(msg);
       }} else {{
-        const msg = '{lang_code}' === 'ar'
-          ? 'تعذر استيراد البيانات من ' + displayName + ': ' + (summary.message || 'لم يتم العثور على بيانات')
-          : 'Failed to import from ' + displayName + ': ' + (summary.message || 'Profile not found');
+        const msg = '{toast_fail_prefix}' + displayName + ': ' + (summary.message || '{toast_fail_default}');
         showToast(msg);
       }}
     }};
@@ -671,14 +719,28 @@ impl InternalPages {
     pub fn render_history_with_nonce(storage: &StorageEngine, lang: Language, token: &str, nonce: &str) -> String {
         let nonce_attr = Self::nonce_attr(nonce);
         let entries = storage.get_recent_history(500).unwrap_or_default();
-        let is_ar = lang.is_rtl();
         let dir = lang.direction();
         let lang_code = lang.code();
 
-        let (page_title, clear_btn_label, empty_label, confirm_msg) = if is_ar {
-            ("سجل التصفح", "مسح سجل التصفح بالكامل", "سجل التصفح فارغ حالياً.", "هل أنت متأكد من مسح جميع بيانات التصفح؟")
-        } else {
-            ("Browsing History", "Clear Browsing Data", "No browsing history recorded yet.", "Are you sure you want to clear all browsing history?")
+        let (page_title, clear_btn_label, empty_label, confirm_msg) = match lang {
+            Language::English => (
+                "Browsing History",
+                "Clear Browsing Data",
+                "No browsing history recorded yet.",
+                "Are you sure you want to clear all browsing history?",
+            ),
+            Language::Indonesian => (
+                "Riwayat Penjelajahan",
+                "Hapus Data Penjelajahan",
+                "Belum ada riwayat penjelajahan yang tercatat.",
+                "Apakah Anda yakin ingin menghapus seluruh riwayat penjelajahan?",
+            ),
+            Language::Javanese => (
+                "Riwayat Jelajah",
+                "Busak Data Jelajah",
+                "Durung ana riwayat jelajah sing kecathet.",
+                "Apa sampeyan yakin arep mbusak kabeh riwayat jelajah?",
+            ),
         };
 
         let mut list_html = String::new();
@@ -716,13 +778,15 @@ impl InternalPages {
     --accent: #00d2ff;
     --text: #f0f2f5;
     --secondary: #9aa0ad;
-    --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Cairo", "Tajawal", sans-serif;
+    --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }}
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{
     background: var(--bg);
     color: var(--text);
     font-family: var(--font);
+    direction: ltr;
+    text-align: left;
     padding: 40px;
     max-width: 900px;
     margin: 0 auto;
@@ -846,14 +910,25 @@ impl InternalPages {
     pub fn render_bookmarks_with_nonce(storage: &StorageEngine, lang: Language, token: &str, nonce: &str) -> String {
         let nonce_attr = Self::nonce_attr(nonce);
         let entries = storage.get_bookmarks().unwrap_or_default();
-        let is_ar = lang.is_rtl();
         let dir = lang.direction();
         let lang_code = lang.code();
 
-        let (page_title, remove_label, empty_label) = if is_ar {
-            ("الإشارات المرجعية والمفضلة", "حذف", "لا توجد مفضلات محفوظة بعد. اضغط على أيقونة النجمة في شريط العناوين لحفظ أي صفحة!")
-        } else {
-            ("Bookmarks", "Remove", "No bookmarks saved yet. Click the star icon in the address bar to bookmark any page!")
+        let (page_title, remove_label, empty_label) = match lang {
+            Language::English => (
+                "Bookmarks",
+                "Remove",
+                "No bookmarks saved yet. Click the star icon in the address bar to bookmark any page!",
+            ),
+            Language::Indonesian => (
+                "Markah",
+                "Hapus",
+                "Belum ada markah tersimpan. Klik ikon bintang di bilah alamat untuk menyimpan halaman!",
+            ),
+            Language::Javanese => (
+                "Tetenger",
+                "Busak",
+                "Durung ana tetenger sing disimpen. Klik ikon lintang ing bilah alamat kanggo nyimpen kaca!",
+            ),
         };
 
         let mut list_html = String::new();
@@ -890,13 +965,15 @@ impl InternalPages {
     --accent: #fbbf24;
     --text: #f0f2f5;
     --secondary: #9aa0ad;
-    --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Cairo", "Tajawal", sans-serif;
+    --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }}
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{
     background: var(--bg);
     color: var(--text);
     font-family: var(--font);
+    direction: ltr;
+    text-align: left;
     padding: 40px;
     max-width: 900px;
     margin: 0 auto;
@@ -990,14 +1067,13 @@ impl InternalPages {
 
     pub fn render_downloads_with_nonce(storage: &StorageEngine, lang: Language, _token: &str, _nonce: &str) -> String {
         let entries = storage.get_downloads().unwrap_or_default();
-        let is_ar = lang.is_rtl();
         let dir = lang.direction();
         let lang_code = lang.code();
 
-        let (page_title, empty_label, completed_badge, failed_badge) = if is_ar {
-            ("التنزيلات", "لا توجد ملفات تم تنزيلها حتى الآن.", "مكتمل", "فشل")
-        } else {
-            ("Downloads", "No downloaded files recorded yet.", "COMPLETED", "FAILED")
+        let (page_title, empty_label, completed_badge, failed_badge) = match lang {
+            Language::English => ("Downloads", "No downloaded files recorded yet.", "COMPLETED", "FAILED"),
+            Language::Indonesian => ("Unduhan", "Belum ada berkas yang diunduh.", "SELESAI", "GAGAL"),
+            Language::Javanese => ("Undhuhan", "Durung ana berkas sing diundhuh.", "RAMPUNG", "GAGAL"),
         };
 
         let mut list_html = String::new();
@@ -1041,13 +1117,15 @@ impl InternalPages {
     --accent: #00d2ff;
     --text: #f0f2f5;
     --secondary: #9aa0ad;
-    --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Cairo", "Tajawal", sans-serif;
+    --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }}
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{
     background: var(--bg);
     color: var(--text);
     font-family: var(--font);
+    direction: ltr;
+    text-align: left;
     padding: 40px;
     max-width: 900px;
     margin: 0 auto;
@@ -1099,17 +1177,241 @@ impl InternalPages {
 
     pub fn render_settings_with_nonce(lang: Language, token: &str, nonce: &str) -> String {
         let nonce_attr = Self::nonce_attr(nonce);
-        let is_ar = lang.is_rtl();
         let dir = lang.direction();
         let lang_code = lang.code();
 
-        if is_ar {
-            format!(
-                r###"<!DOCTYPE html>
+        let en_active = if lang == Language::English { " active" } else { "" };
+        let id_active = if lang == Language::Indonesian { " active" } else { "" };
+        let jv_active = if lang == Language::Javanese { " active" } else { "" };
+
+        let (
+            doc_title,
+            header_title,
+            mig_sec,
+            mig_chrome_t,
+            mig_chrome_d,
+            mig_chrome_btn,
+            mig_brave_t,
+            mig_brave_d,
+            mig_brave_btn,
+            mig_ff_t,
+            mig_ff_d,
+            mig_ff_btn,
+            web_sec,
+            google_t,
+            google_d,
+            google_btn,
+            gemini_t,
+            gemini_d,
+            gemini_btn,
+            cookie_t,
+            cookie_d,
+            enabled_badge,
+            shield_sec,
+            adblock_t,
+            adblock_d,
+            cosmetic_t,
+            cosmetic_d,
+            active_badge,
+            search_sec,
+            search_t,
+            search_d,
+            search_badge,
+            app_sec,
+            win_ctrl_t,
+            win_ctrl_d,
+            win_ctrl_btn,
+            tab_close_t,
+            tab_close_d,
+            tab_close_btn,
+            sys_bar_t,
+            sys_bar_d,
+            sys_bar_btn,
+            arch_sec,
+            core_t,
+            core_d,
+            core_badge,
+            toast_win_ctrl,
+            toast_tab_close,
+            toast_sys_bar,
+            toast_importing_prefix,
+            toast_import_done_1,
+            toast_import_done_2,
+            toast_import_done_3,
+        ) = match lang {
+            Language::English => (
+                "Settings - Golek",
+                "Golek Settings",
+                "Browser Data Migration",
+                "Import from Google Chrome",
+                "Imports bookmarks and history from your local Google Chrome profile.",
+                "Import Chrome",
+                "Import from Brave Browser",
+                "Imports bookmarks and history from your local Brave profile.",
+                "Import Brave",
+                "Import from Mozilla Firefox",
+                "Imports bookmarks and history from Firefox SQLite databases.",
+                "Import Firefox",
+                "Web Services & Gemini Assistant",
+                "Google Services Sign-in",
+                "Launch official Google account authentication page in a dedicated browser tab.",
+                "Sign in to Google",
+                "Google Gemini Quick Access",
+                "Launch Google Gemini in a new tab for research assistance and query analysis.",
+                "Launch Gemini",
+                "Cookie & Session Storage",
+                "Store web cookies and session state locally in the user config profile.",
+                "ENABLED",
+                "Shields & Privacy Protection",
+                "Global Ad & Tracker Blocking",
+                "Brave Adblock engine blocking third-party telemetry, ads, and malware.",
+                "Cosmetic Element Hiding",
+                "Removes empty visual gaps and collapsed ad banners on web pages.",
+                "ACTIVE",
+                "Search Engine",
+                "Default Search Provider",
+                "Google Search engine configured for universal omnibox queries.",
+                "Google (Default)",
+                "Appearance & Window Controls",
+                "Window Caption Controls",
+                "Show or hide the window caption buttons (Minimize, Maximize, Close) in the tab bar.",
+                "Toggle Controls",
+                "Tab Close (X) Button",
+                "Show or hide the close (X) button on tabs to prevent accidental tab closing.",
+                "Toggle Close (X)",
+                "System Title Bar",
+                "Use OS native window decoration title bar instead of integrated tab bar.",
+                "Toggle System Bar",
+                "Architecture & Diagnostics",
+                "Golek Core Engine",
+                "Rust + Wry 0.57 + WebKitGTK 4.1 + Native Chrome spoofing.",
+                "v0.2.0",
+                "Toggled Window Caption Controls",
+                "Toggled Tab Close Button",
+                "Toggled System Title Bar",
+                "Importing data from ",
+                "Successfully imported ",
+                " bookmarks and ",
+                " history entries from ",
+            ),
+            Language::Indonesian => (
+                "Pengaturan - Golek",
+                "Pengaturan Golek",
+                "Migrasi Data Peramban",
+                "Impor dari Google Chrome",
+                "Mengimpor markah dan riwayat penjelajahan dari profil lokal Google Chrome Anda.",
+                "Impor Chrome",
+                "Impor dari Brave Browser",
+                "Mengimpor markah dan riwayat penjelajahan dari profil lokal Brave Anda.",
+                "Impor Brave",
+                "Impor dari Mozilla Firefox",
+                "Mengimpor markah dan riwayat penjelajahan dari basis data SQLite Firefox.",
+                "Impor Firefox",
+                "Layanan Web & Asisten Gemini",
+                "Masuk Layanan Google",
+                "Buka halaman autentikasi resmi akun Google di tab baru.",
+                "Masuk ke Google",
+                "Akses Cepat Google Gemini",
+                "Buka Google Gemini di tab baru untuk bantuan riset dan analisis informasi.",
+                "Buka Gemini",
+                "Penyimpanan Cookie & Sesi",
+                "Simpan cookie web dan sesi aktif secara lokal pada profil pengguna.",
+                "AKTIF",
+                "Perlindungan Privasi & Shield",
+                "Pemblokiran Iklan & Pelacak Global",
+                "Mesin Brave Adblock memblokir telemetri pihak ketiga, iklan, dan malware.",
+                "Penyembunyian Elemen Kosmetik",
+                "Menghapus celah kosong dan spanduk iklan pada halaman web.",
+                "AKTIF",
+                "Mesin Pencari",
+                "Penyedia Pencarian Bawaan",
+                "Google Search dikonfigurasi secara bawaan untuk pencarian bilah alamat.",
+                "Google (Bawaan)",
+                "Tampilan & Kontrol Jendela",
+                "Tombol Kontrol Jendela",
+                "Tampilkan atau sembunyikan tombol kontrol jendela (Perkecil, Perbesar, Tutup) di bilah tab.",
+                "Ubah Kontrol",
+                "Tombol Tutup Tab (X)",
+                "Tampilkan atau sembunyikan tombol tutup (X) pada tab untuk mencegah penutupan tidak sengaja.",
+                "Ubah Tombol (X)",
+                "Bilah Judul Sistem",
+                "Gunakan bilah judul bawaan sistem operasi alih-alih bilah tab terintegrasi.",
+                "Ubah Bilah Sistem",
+                "Arsitektur & Diagnostik",
+                "Mesin Inti Golek",
+                "Rust + Wry 0.57 + WebKitGTK 4.1 + kompatibilitas identitas Chrome natif.",
+                "v0.2.0",
+                "Tombol kontrol jendela diperbarui",
+                "Tombol tutup tab diperbarui",
+                "Bilah judul sistem diperbarui",
+                "Mengimpor data dari ",
+                "Berhasil mengimpor ",
+                " markah dan ",
+                " riwayat dari ",
+            ),
+            Language::Javanese => (
+                "Setelan - Golek",
+                "Setelan Golek",
+                "Migrasi Data Peramban",
+                "Impor saka Google Chrome",
+                "Ngimpor tetenger lan riwayat jelajah saka profil lokal Google Chrome sampeyan.",
+                "Impor Chrome",
+                "Impor saka Brave Browser",
+                "Ngimpor tetenger lan riwayat jelajah saka profil lokal Brave sampeyan.",
+                "Impor Brave",
+                "Impor saka Mozilla Firefox",
+                "Ngimpor tetenger lan riwayat jelajah saka basis data SQLite Firefox.",
+                "Impor Firefox",
+                "Layanan Web & Asisten Gemini",
+                "Mlebu Layanan Google",
+                "Bukak kaca autentikasi resmi akun Google ing tab anyar.",
+                "Mlebu Google",
+                "Akses Cepet Google Gemini",
+                "Bukak Google Gemini ing tab anyar kanggo pitulungan riset lan analisis informasi.",
+                "Bukak Gemini",
+                "Panyimpenan Cookie & Sesi",
+                "Simpen cookie web lan sesi aktif sacara lokal ing profil panganggo.",
+                "URIP",
+                "Pangayoman Privasi & Shield",
+                "Blokir Iklan & Pelacak Global",
+                "Mesin Brave Adblock mblokir telemetri pihak katelu, iklan, lan malware.",
+                "Ndelikake Elemen Kosmetik",
+                "Mbusak celah kosong lan spanduk iklan ing kaca web supaya tetep resik.",
+                "AKTIF",
+                "Mesin Pangluru",
+                "Penyedia Pangluru Baku",
+                "Google Search ditata minangka mesin pangluru baku kanggo bilah alamat.",
+                "Google (Baku)",
+                "Tampilan & Kontrol Jendhela",
+                "Tombol Kontrol Jendhela",
+                "Tuduhake utawa delikake tombol kontrol jendhela (Cilikake, Gedhekake, Tutup) ing bilah tab.",
+                "Ganti Kontrol",
+                "Tombol Tutup Tab (X)",
+                "Tuduhake utawa delikake tombol tutup (X) ing tab supaya ora ora sengaja ketutup.",
+                "Ganti Tombol (X)",
+                "Bilah Judhul Sistem",
+                "Gunakake bilah judhul asli sistem operasi tinimbang bilah tab terintegrasi.",
+                "Ganti Bilah Sistem",
+                "Arsitektur & Diagnostik",
+                "Mesin Inti Golek",
+                "Rust + Wry 0.57 + WebKitGTK 4.1 + kompatibilitas identitas Chrome natif.",
+                "v0.2.0",
+                "Tombol kontrol jendhela diganti",
+                "Tombol tutup tab diganti",
+                "Bilah judhul sistem diganti",
+                "Ngimpor data saka ",
+                "Kasil ngimpor ",
+                " tetenger lan ",
+                " riwayat saka ",
+            ),
+        };
+
+        format!(
+            r###"<!DOCTYPE html>
 <html lang="{lang_code}" dir="{dir}">
 <head>
 <meta charset="utf-8">
-<title>الإعدادات - Golek 2027</title>
+<title>{doc_title}</title>
 <style>
   :root {{
     --bg: #0f1013;
@@ -1119,13 +1421,15 @@ impl InternalPages {
     --accent-gemini: #a855f7;
     --text: #f0f2f5;
     --secondary: #9aa0ad;
-    --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Cairo", "Tajawal", sans-serif;
+    --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }}
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{
     background: var(--bg);
     color: var(--text);
     font-family: var(--font);
+    direction: ltr;
+    text-align: left;
     padding: 40px;
     max-width: 820px;
     margin: 0 auto;
@@ -1137,11 +1441,13 @@ impl InternalPages {
     margin-bottom: 24px;
     padding-bottom: 16px;
     border-bottom: 1px solid var(--border);
+    gap: 16px;
+    flex-wrap: wrap;
   }}
   h1 {{ font-size: 26px; }}
   .lang-toggle-bar {{
     display: flex;
-    gap: 8px;
+    gap: 6px;
     background: rgba(255, 255, 255, 0.05);
     padding: 4px;
     border-radius: 8px;
@@ -1157,6 +1463,9 @@ impl InternalPages {
     font-weight: 600;
     cursor: pointer;
     transition: all 0.15s;
+  }}
+  .lang-btn:hover {{
+    color: var(--text);
   }}
   .lang-btn.active {{
     background: var(--accent);
@@ -1174,6 +1483,7 @@ impl InternalPages {
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 16px;
     padding: 14px 0;
     border-bottom: 1px solid rgba(255,255,255,0.05);
   }}
@@ -1186,357 +1496,7 @@ impl InternalPages {
     border-radius: 6px;
     font-size: 11px;
     font-weight: 600;
-  }}
-  .badge.purple {{
-    background: rgba(168, 85, 247, 0.18);
-    color: var(--accent-gemini);
-  }}
-  .badge.green {{
-    background: rgba(16, 185, 129, 0.18);
-    color: #10b981;
-  }}
-  .btn-action {{
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid var(--border);
-    color: var(--text);
-    padding: 7px 16px;
-    border-radius: 6px;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background 0.15s, border-color 0.15s;
-    font-family: inherit;
-  }}
-  .btn-action:hover {{
-    background: rgba(0, 210, 255, 0.15);
-    border-color: var(--accent);
-  }}
-  .btn-action.purple:hover {{
-    background: rgba(168, 85, 247, 0.2);
-    border-color: var(--accent-gemini);
-  }}
-  .toast {{
-    position: fixed;
-    bottom: 24px;
-    left: 50%;
-    transform: translateX(-50%);
-    background: #1e2028;
-    border: 1px solid var(--accent);
-    color: #fff;
-    padding: 12px 24px;
-    border-radius: 10px;
-    display: none;
-    font-size: 13px;
-    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
-    z-index: 1000;
-  }}
-</style>
-</head>
-<body>
-  <div class="header-wrap">
-    <h1>إعدادات المتصفح</h1>
-    <div class="lang-toggle-bar">
-      <button class="lang-btn active">العربية</button>
-      <button class="lang-btn" data-lang="en">English</button>
-    </div>
-  </div>
-
-  <!-- Data Migration Section -->
-  <div class="section">
-    <div class="section-title">استيراد البيانات والمفضلة</div>
-    <div class="setting-row">
-      <div>
-        <div>استيراد من Google Chrome</div>
-        <div class="setting-desc">استيراد الإشارات المرجعية وسجل التصفح من ملف Chrome الشخصي المحلي بنقرة واحدة.</div>
-      </div>
-      <button class="btn-action" data-import="google-chrome">استيراد Chrome</button>
-    </div>
-    <div class="setting-row">
-      <div>
-        <div>استيراد من Brave Browser</div>
-        <div class="setting-desc">استيراد الإشارات وسجل التصفح وقوائم المواقع من متصفح Brave.</div>
-      </div>
-      <button class="btn-action" data-import="brave">استيراد Brave</button>
-    </div>
-    <div class="setting-row">
-      <div>
-        <div>استيراد من Mozilla Firefox</div>
-        <div class="setting-desc">استيراد الإشارات وسجل التصفح من قواعد بيانات Firefox SQLite.</div>
-      </div>
-      <button class="btn-action" data-import="firefox">استيراد Firefox</button>
-    </div>
-  </div>
-
-  <!-- Google & Gemini AI Integration -->
-  <div class="section">
-    <div class="section-title">خدمات الويب ومساعد Gemini</div>
-    <div class="setting-row">
-      <div>
-        <div>تسجيل الدخول بحساب Google</div>
-        <div class="setting-desc">فتح صفحة تسجيل الدخول الرسمية لخدمات Google عبر المتصفح.</div>
-      </div>
-      <button class="btn-action" data-action="google-login">تسجيل الدخول</button>
-    </div>
-    <div class="setting-row">
-      <div>
-        <div>الوصول السريع إلى Google Gemini</div>
-        <div class="setting-desc">فتح واجهة Gemini في لسان جديد للمساعدة الذكية في البحث وتحليل المعلومات.</div>
-      </div>
-      <button class="btn-action purple" data-action="open-gemini">فتح Gemini</button>
-    </div>
-    <div class="setting-row">
-      <div>
-        <div>إدارة الجلسات وملفات تعريف الارتباط</div>
-        <div class="setting-desc">حفظ ملفات تعريف الارتباط محلياً في مجلد الإعدادات لضمان بقاء الجلسات النشطة.</div>
-      </div>
-      <span class="badge green">مفعل تلقائياً</span>
-    </div>
-  </div>
-
-  <!-- Shields Section -->
-  <div class="section">
-    <div class="section-title">حماية الخصوصية والإعلانات</div>
-    <div class="setting-row">
-      <div>
-        <div>حجب الإعلانات والمتتبعات العالمية</div>
-        <div class="setting-desc">محرك Brave Adblock المتقدم لحجب المتتبعات والإعلانات والبرمجيات الخبيثة.</div>
-      </div>
-      <span class="badge">نشط ومفعل</span>
-    </div>
-    <div class="setting-row">
-      <div>
-        <div>إخفاء الفراغات الإعلانية</div>
-        <div class="setting-desc">إزالة المساحات الفارغة وبانرات الإعلانات المنهارة في صفحات الويب لتجربة تصفح نظيفة.</div>
-      </div>
-      <span class="badge">نشط ومفعل</span>
-    </div>
-  </div>
-
-  <!-- Search Engine -->
-  <div class="section">
-    <div class="section-title">محرك البحث الافتراضي</div>
-    <div class="setting-row">
-      <div>
-        <div>مزود البحث الافتراضي</div>
-        <div class="setting-desc">محرك Google مهيأ افتراضياً لجميع استعلامات شريط العناوين.</div>
-      </div>
-      <span class="badge">محرك Google الافتراضي</span>
-    </div>
-  </div>
-
-  <!-- Appearance & Window Controls -->
-  <div class="section">
-    <div class="section-title">المظهر والتحكم بالنوافذ والتبويبات</div>
-    <div class="setting-row">
-      <div>
-        <div>أزرار التحكم بالنافذة</div>
-        <div class="setting-desc">إظهار أو إخفاء أزرار التحكم بالنافذة في شريط التبويبات العلوي لمنح التبويبات المساحة الكاملة.</div>
-      </div>
-      <button class="btn-action" data-action="toggle-window-controls">تبديل الإظهار</button>
-    </div>
-    <div class="setting-row">
-      <div>
-        <div>زر إغلاق التبويب</div>
-        <div class="setting-desc">إظهار أو إخفاء زر الإغلاق من التبويبات لمنع الإغلاق بالخطأ وزيادة اتساع العناوين.</div>
-      </div>
-      <button class="btn-action" data-action="toggle-tab-close">تبديل الإظهار</button>
-    </div>
-    <div class="setting-row">
-      <div>
-        <div>شريط عنوان النظام الأصلي</div>
-        <div class="setting-desc">استخدام شريط العنوان المخصص من نظام التشغيل بدلاً من شريط التبويبات المدمج.</div>
-      </div>
-      <button class="btn-action" data-action="toggle-system-titlebar">تبديل الإظهار</button>
-    </div>
-  </div>
-
-  <!-- Engine Info -->
-  <div class="section">
-    <div class="section-title">معلومات المحرك والنظام</div>
-    <div class="setting-row">
-      <div>
-        <div>محرك Golek الأساسي</div>
-        <div class="setting-desc">مبني بلغة Rust مع Wry 0.57 و WebKitGTK 4.1 وتقنيات محاكاة هوية كروم الأصلية.</div>
-      </div>
-      <span class="badge">إصدار 2027</span>
-    </div>
-  </div>
-
-  <div class="toast" id="toast"></div>
-
-  <script{nonce_attr}>
-    function sendIpc(action, data) {{
-      const payload = JSON.stringify({{ action: action, token: "{token}", ...(data || {{}}) }});
-      if (window.ipc && typeof window.ipc.postMessage === 'function') {{
-        window.ipc.postMessage(payload);
-        return;
-      }}
-      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ipc) {{
-        window.webkit.messageHandlers.ipc.postMessage(payload);
-        return;
-      }}
-      window.location.href = 'golek-action://' + encodeURIComponent(payload);
-    }}
-
-    function switchLang(code) {{
-      sendIpc('set_language', {{ target: code }});
-      setTimeout(() => location.reload(), 200);
-    }}
-
-    function toggleWindowControls() {{
-      sendIpc('toggle_window_controls');
-      showToast('تم تبديل أزرار التحكم بالنافذة');
-    }}
-
-    function toggleTabClose() {{
-      sendIpc('toggle_tab_close');
-      showToast('تم تبديل زر إغلاق التبويبات');
-    }}
-
-    function toggleSystemTitlebar() {{
-      sendIpc('toggle_decorations');
-      showToast('تم تبديل استخدام شريط عنوان النظام');
-    }}
-
-    const browserNames = {{
-      'google-chrome': 'Google Chrome',
-      'chromium': 'Chromium',
-      'brave': 'Brave',
-      'microsoft-edge': 'Microsoft Edge',
-      'firefox': 'Firefox'
-    }};
-
-    function runImport(browser) {{
-      const bName = browserNames[browser] || browser;
-      showToast('جاري استيراد البيانات من ' + bName + '...');
-      sendIpc('import_data', {{ target: browser }});
-    }}
-
-    function loginGoogle() {{
-      sendIpc('google_login');
-    }}
-
-    function openGemini() {{
-      sendIpc('open_gemini');
-    }}
-
-    document.querySelectorAll('[data-lang]').forEach((btn) => {{
-      btn.addEventListener('click', () => switchLang(btn.getAttribute('data-lang')));
-    }});
-    document.querySelectorAll('[data-import]').forEach((btn) => {{
-      btn.addEventListener('click', () => runImport(btn.getAttribute('data-import')));
-    }});
-    document.querySelectorAll('[data-action]').forEach((btn) => {{
-      btn.addEventListener('click', () => {{
-        const act = btn.getAttribute('data-action');
-        if (act === 'google-login') loginGoogle();
-        else if (act === 'open-gemini') openGemini();
-        else if (act === 'toggle-window-controls') toggleWindowControls();
-        else if (act === 'toggle-tab-close') toggleTabClose();
-        else if (act === 'toggle-system-titlebar') toggleSystemTitlebar();
-      }});
-    }});
-
-    window.golekOnImportFinished = function(summary) {{
-      const bName = browserNames[summary.browser_name] || summary.browser_name;
-      showToast('تم بنجاح استيراد ' + summary.bookmarks_imported + ' مفضلة و ' + summary.history_imported + ' رابط من ' + bName);
-    }};
-
-    function showToast(msg) {{
-      const t = document.getElementById('toast');
-      t.textContent = msg;
-      t.style.display = 'block';
-      setTimeout(() => {{ t.style.display = 'none'; }}, 5000);
-    }}
-  </script>
-</body>
-</html>
-"###
-            )
-        } else {
-            // English Interface
-            format!(
-                r###"<!DOCTYPE html>
-<html lang="{lang_code}" dir="{dir}">
-<head>
-<meta charset="utf-8">
-<title>Settings - Golek 2027</title>
-<style>
-  :root {{
-    --bg: #0f1013;
-    --card: #18191f;
-    --border: #282a33;
-    --accent: #00d2ff;
-    --accent-gemini: #a855f7;
-    --text: #f0f2f5;
-    --secondary: #9aa0ad;
-    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  }}
-  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  body {{
-    background: var(--bg);
-    color: var(--text);
-    font-family: var(--font);
-    padding: 40px;
-    max-width: 820px;
-    margin: 0 auto;
-  }}
-  .header-wrap {{
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 24px;
-    padding-bottom: 16px;
-    border-bottom: 1px solid var(--border);
-  }}
-  h1 {{ font-size: 26px; }}
-  .lang-toggle-bar {{
-    display: flex;
-    gap: 8px;
-    background: rgba(255, 255, 255, 0.05);
-    padding: 4px;
-    border-radius: 8px;
-    border: 1px solid var(--border);
-  }}
-  .lang-btn {{
-    background: transparent;
-    border: none;
-    color: var(--secondary);
-    padding: 6px 14px;
-    border-radius: 6px;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.15s;
-  }}
-  .lang-btn.active {{
-    background: var(--accent);
-    color: #000000;
-  }}
-  .section {{
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 20px;
-    margin-bottom: 20px;
-  }}
-  .section-title {{ font-size: 16px; font-weight: 600; margin-bottom: 12px; }}
-  .setting-row {{
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 14px 0;
-    border-bottom: 1px solid rgba(255,255,255,0.05);
-  }}
-  .setting-row:last-child {{ border-bottom: none; }}
-  .setting-desc {{ font-size: 12px; color: var(--secondary); margin-top: 4px; }}
-  .badge {{
-    background: rgba(0, 210, 255, 0.15);
-    color: var(--accent);
-    padding: 5px 10px;
-    border-radius: 6px;
-    font-size: 11px;
-    font-weight: 600;
+    flex-shrink: 0;
   }}
   .badge.purple {{
     background: rgba(168, 85, 247, 0.18);
@@ -1556,6 +1516,8 @@ impl InternalPages {
     font-weight: 500;
     cursor: pointer;
     transition: background 0.15s, border-color 0.15s;
+    font-family: inherit;
+    flex-shrink: 0;
   }}
   .btn-action:hover {{
     background: rgba(0, 210, 255, 0.15);
@@ -1576,136 +1538,139 @@ impl InternalPages {
     border-radius: 8px;
     display: none;
     font-size: 13px;
+    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+    z-index: 1000;
   }}
 </style>
 </head>
 <body>
   <div class="header-wrap">
-    <h1>Golek Settings</h1>
+    <h1>{header_title}</h1>
     <div class="lang-toggle-bar">
-      <button class="lang-btn" data-lang="ar">العربية</button>
-      <button class="lang-btn active">English</button>
+      <button class="lang-btn{en_active}" data-lang="en">English</button>
+      <button class="lang-btn{id_active}" data-lang="id">Indonesia</button>
+      <button class="lang-btn{jv_active}" data-lang="jv">Jawa</button>
     </div>
   </div>
 
   <!-- Data Migration Section -->
   <div class="section">
-    <div class="section-title">Browser Data Migration</div>
+    <div class="section-title">{mig_sec}</div>
     <div class="setting-row">
       <div>
-        <div>Import from Google Chrome</div>
-        <div class="setting-desc">Imports bookmarks and history from your local Google Chrome profile.</div>
+        <div>{mig_chrome_t}</div>
+        <div class="setting-desc">{mig_chrome_d}</div>
       </div>
-      <button class="btn-action" data-import="google-chrome">Import Chrome</button>
+      <button class="btn-action" data-import="google-chrome">{mig_chrome_btn}</button>
     </div>
     <div class="setting-row">
       <div>
-        <div>Import from Brave Browser</div>
-        <div class="setting-desc">Imports bookmarks and history from your local Brave profile.</div>
+        <div>{mig_brave_t}</div>
+        <div class="setting-desc">{mig_brave_d}</div>
       </div>
-      <button class="btn-action" data-import="brave">Import Brave</button>
+      <button class="btn-action" data-import="brave">{mig_brave_btn}</button>
     </div>
     <div class="setting-row">
       <div>
-        <div>Import from Mozilla Firefox</div>
-        <div class="setting-desc">Imports bookmarks and history from Firefox SQLite databases.</div>
+        <div>{mig_ff_t}</div>
+        <div class="setting-desc">{mig_ff_d}</div>
       </div>
-      <button class="btn-action" data-import="firefox">Import Firefox</button>
+      <button class="btn-action" data-import="firefox">{mig_ff_btn}</button>
     </div>
   </div>
 
   <!-- Google & Gemini AI Integration -->
   <div class="section">
-    <div class="section-title">Web Services & Gemini Assistant</div>
+    <div class="section-title">{web_sec}</div>
     <div class="setting-row">
       <div>
-        <div>Google Services Sign-in</div>
-        <div class="setting-desc">Launch official Google account authentication page in a dedicated browser tab.</div>
+        <div>{google_t}</div>
+        <div class="setting-desc">{google_d}</div>
       </div>
-      <button class="btn-action" data-action="google-login">Sign in to Google</button>
+      <button class="btn-action" data-action="google-login">{google_btn}</button>
     </div>
     <div class="setting-row">
       <div>
-        <div>Google Gemini Quick Access</div>
-        <div class="setting-desc">Launch Google Gemini in a new tab for research assistance and query analysis.</div>
+        <div>{gemini_t}</div>
+        <div class="setting-desc">{gemini_d}</div>
       </div>
-      <button class="btn-action purple" data-action="open-gemini">Launch Gemini</button>
+      <button class="btn-action purple" data-action="open-gemini">{gemini_btn}</button>
     </div>
     <div class="setting-row">
       <div>
-        <div>Cookie & Session Storage</div>
-        <div class="setting-desc">Store web cookies and session state locally in the user config profile.</div>
+        <div>{cookie_t}</div>
+        <div class="setting-desc">{cookie_d}</div>
       </div>
-      <span class="badge green">ENABLED</span>
+      <span class="badge green">{enabled_badge}</span>
     </div>
   </div>
 
   <!-- Shields Section -->
   <div class="section">
-    <div class="section-title">Shields & Privacy Protection</div>
+    <div class="section-title">{shield_sec}</div>
     <div class="setting-row">
       <div>
-        <div>Global Ad & Tracker Blocking</div>
-        <div class="setting-desc">Brave Adblock engine blocking third-party telemetry, ads, and malware.</div>
+        <div>{adblock_t}</div>
+        <div class="setting-desc">{adblock_d}</div>
       </div>
-      <span class="badge">ACTIVE</span>
+      <span class="badge">{active_badge}</span>
     </div>
     <div class="setting-row">
       <div>
-        <div>Cosmetic Element Hiding</div>
-        <div class="setting-desc">Removes empty visual gaps and collapsed ad banners on web pages.</div>
+        <div>{cosmetic_t}</div>
+        <div class="setting-desc">{cosmetic_d}</div>
       </div>
-      <span class="badge">ACTIVE</span>
+      <span class="badge">{active_badge}</span>
     </div>
   </div>
 
   <!-- Search Engine -->
   <div class="section">
-    <div class="section-title">Search Engine</div>
+    <div class="section-title">{search_sec}</div>
     <div class="setting-row">
       <div>
-        <div>Default Search Provider</div>
-        <div class="setting-desc">Google Search engine configured for universal omnibox queries.</div>
+        <div>{search_t}</div>
+        <div class="setting-desc">{search_d}</div>
       </div>
-      <span class="badge">Google (Default)</span>
+      <span class="badge">{search_badge}</span>
     </div>
   </div>
 
   <!-- Appearance & Window Controls -->
   <div class="section">
-    <div class="section-title">Appearance & Window Controls</div>
+    <div class="section-title">{app_sec}</div>
     <div class="setting-row">
       <div>
-        <div>Window Caption Controls</div>
-        <div class="setting-desc">Show or hide the window caption buttons (Minimize, Maximize, Close) in the tab bar.</div>
+        <div>{win_ctrl_t}</div>
+        <div class="setting-desc">{win_ctrl_d}</div>
       </div>
-      <button class="btn-action" data-action="toggle-window-controls">Toggle Controls</button>
+      <button class="btn-action" data-action="toggle-window-controls">{win_ctrl_btn}</button>
     </div>
     <div class="setting-row">
       <div>
-        <div>Tab Close (X) Button</div>
-        <div class="setting-desc">Show or hide the close (X) button on tabs to prevent accidental tab closing.</div>
+        <div>{tab_close_t}</div>
+        <div class="setting-desc">{tab_close_d}</div>
       </div>
-      <button class="btn-action" data-action="toggle-tab-close">Toggle Close (X)</button>
+      <button class="btn-action" data-action="toggle-tab-close">{tab_close_btn}</button>
     </div>
     <div class="setting-row">
       <div>
-        <div>System Title Bar</div>
-        <div class="setting-desc">Use OS native window decoration title bar instead of integrated tab bar.</div>
+        <div>{sys_bar_t}</div>
+        <div class="setting-desc">{sys_bar_d}</div>
       </div>
-      <button class="btn-action" data-action="toggle-system-titlebar">Toggle System Bar</button>
+      <button class="btn-action" data-action="toggle-system-titlebar">{sys_bar_btn}</button>
     </div>
   </div>
 
   <!-- Engine Info -->
   <div class="section">
-    <div class="section-title">Architecture & Diagnostics</div>
+    <div class="section-title">{arch_sec}</div>
     <div class="setting-row">
       <div>
-        <div>Golek Core Engine</div>
-        <div class="setting-desc">Rust + Wry 0.57 + WebKitGTK 4.1 + Native Chrome spoofing.</div>
+        <div>{core_t}</div>
+        <div class="setting-desc">{core_d}</div>
       </div>
-      <span class="badge">v0.2.0 (2027 Edition)</span>
+      <span class="badge">{core_badge}</span>
     </div>
   </div>
 
@@ -1732,17 +1697,17 @@ impl InternalPages {
 
     function toggleWindowControls() {{
       sendIpc('toggle_window_controls');
-      showToast('Toggled Window Caption Controls');
+      showToast('{toast_win_ctrl}');
     }}
 
     function toggleTabClose() {{
       sendIpc('toggle_tab_close');
-      showToast('Toggled Tab Close Button');
+      showToast('{toast_tab_close}');
     }}
 
     function toggleSystemTitlebar() {{
       sendIpc('toggle_decorations');
-      showToast('Toggled System Title Bar');
+      showToast('{toast_sys_bar}');
     }}
 
     const browserNames = {{
@@ -1755,7 +1720,7 @@ impl InternalPages {
 
     function runImport(browser) {{
       const bName = browserNames[browser] || browser;
-      showToast('Importing data from ' + bName + '...');
+      showToast('{toast_importing_prefix}' + bName + '...');
       sendIpc('import_data', {{ target: browser }});
     }}
 
@@ -1786,7 +1751,7 @@ impl InternalPages {
 
     window.golekOnImportFinished = function(summary) {{
       const bName = browserNames[summary.browser_name] || summary.browser_name;
-      showToast('Successfully imported ' + summary.bookmarks_imported + ' bookmarks and ' + summary.history_imported + ' history entries from ' + bName);
+      showToast('{toast_import_done_1}' + summary.bookmarks_imported + '{toast_import_done_2}' + summary.history_imported + '{toast_import_done_3}' + bName);
     }};
 
     function showToast(msg) {{
@@ -1799,8 +1764,7 @@ impl InternalPages {
 </body>
 </html>
 "###
-            )
-        }
+        )
     }
 }
 
@@ -1827,35 +1791,51 @@ mod tests {
     #[test]
     fn test_render_settings_contains_accurate_descriptions() {
         let test_token = "secret_nonce_abc123";
-        let ar_html = InternalPages::render_settings(Language::Arabic, test_token);
-        assert!(ar_html.contains("خدمات الويب ومساعد Gemini"));
-        assert!(ar_html.contains("الوصول السريع إلى Google Gemini"));
-        assert!(ar_html.contains("إدارة الجلسات وملفات تعريف الارتباط"));
-        assert!(ar_html.contains("dir=\"rtl\""));
-        assert!(ar_html.contains(test_token));
 
         let en_html = InternalPages::render_settings(Language::English, test_token);
-        assert!(en_html.contains("Web Services &amp; Gemini Assistant") || en_html.contains("Web Services & Gemini Assistant"));
+        assert!(en_html.contains("Web Services & Gemini Assistant"));
         assert!(en_html.contains("Google Gemini Quick Access"));
-        assert!(en_html.contains("Cookie &amp; Session Storage") || en_html.contains("Cookie & Session Storage"));
+        assert!(en_html.contains("Cookie & Session Storage"));
         assert!(en_html.contains("dir=\"ltr\""));
+        assert!(!en_html.contains("dir=\"rtl\""));
         assert!(en_html.contains(test_token));
+
+        let id_html = InternalPages::render_settings(Language::Indonesian, test_token);
+        assert!(id_html.contains("Pengaturan Golek"));
+        assert!(id_html.contains("Layanan Web & Asisten Gemini"));
+        assert!(id_html.contains("dir=\"ltr\""));
+        assert!(!id_html.contains("dir=\"rtl\""));
+        assert!(id_html.contains(test_token));
+
+        let jv_html = InternalPages::render_settings(Language::Javanese, test_token);
+        assert!(jv_html.contains("Setelan Golek"));
+        assert!(jv_html.contains("Layanan Web & Asisten Gemini"));
+        assert!(jv_html.contains("dir=\"ltr\""));
+        assert!(!jv_html.contains("dir=\"rtl\""));
+        assert!(jv_html.contains(test_token));
     }
 
     #[test]
-    fn test_render_newtab_bidi() {
+    fn test_render_newtab_trilingual_ltr() {
         let test_token = "newtab_token_xyz987";
-        let ar_newtab = InternalPages::render_newtab(500, Language::Arabic, test_token);
-        assert!(ar_newtab.contains("dir=\"rtl\""));
-        assert!(ar_newtab.contains("lang=\"ar\""));
-        assert!(ar_newtab.contains("أهلاً بك في Golek"));
-        assert!(ar_newtab.contains(test_token));
 
         let en_newtab = InternalPages::render_newtab(500, Language::English, test_token);
         assert!(en_newtab.contains("dir=\"ltr\""));
         assert!(en_newtab.contains("lang=\"en\""));
         assert!(en_newtab.contains("Welcome to Golek"));
         assert!(en_newtab.contains(test_token));
+
+        let id_newtab = InternalPages::render_newtab(500, Language::Indonesian, test_token);
+        assert!(id_newtab.contains("dir=\"ltr\""));
+        assert!(id_newtab.contains("lang=\"id\""));
+        assert!(id_newtab.contains("Selamat Datang di Golek"));
+        assert!(id_newtab.contains(test_token));
+
+        let jv_newtab = InternalPages::render_newtab(500, Language::Javanese, test_token);
+        assert!(jv_newtab.contains("dir=\"ltr\""));
+        assert!(jv_newtab.contains("lang=\"jv\""));
+        assert!(jv_newtab.contains("Sugeng Rawuh ing Golek"));
+        assert!(jv_newtab.contains(test_token));
     }
 
     #[test]
@@ -1871,8 +1851,12 @@ mod tests {
         assert!(settings_en.contains("<script nonce=\"nonce_deadbeef\">"));
         assert!(!settings_en.contains("onclick="));
 
-        let settings_ar = InternalPages::render_settings_with_nonce(Language::Arabic, token, nonce);
-        assert!(settings_ar.contains("<script nonce=\"nonce_deadbeef\">"));
-        assert!(!settings_ar.contains("onclick="));
+        let settings_id = InternalPages::render_settings_with_nonce(Language::Indonesian, token, nonce);
+        assert!(settings_id.contains("<script nonce=\"nonce_deadbeef\">"));
+        assert!(!settings_id.contains("onclick="));
+
+        let settings_jv = InternalPages::render_settings_with_nonce(Language::Javanese, token, nonce);
+        assert!(settings_jv.contains("<script nonce=\"nonce_deadbeef\">"));
+        assert!(!settings_jv.contains("onclick="));
     }
 }

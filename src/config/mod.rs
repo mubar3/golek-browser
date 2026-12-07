@@ -37,7 +37,7 @@ fn default_false() -> bool {
     false
 }
 fn default_lang() -> String {
-    "ar".to_string()
+    "en".to_string()
 }
 
 impl Default for BrowserConfig {
@@ -84,6 +84,11 @@ impl BrowserConfig {
                                 warn!("Unsafe homepage scheme in config.json ('{}'), resetting to default.", cfg.homepage);
                                 cfg.homepage = default_homepage();
                             }
+                            let normalized_lang = crate::i18n::Language::from_code(&cfg.language).code().to_string();
+                            if cfg.language != normalized_lang {
+                                info!("Migrating unsupported language '{}' in config.json to '{}'", cfg.language, normalized_lang);
+                                cfg.language = normalized_lang;
+                            }
                             info!("Loaded persistent configuration from {}", path.display());
                             cfg
                         }
@@ -126,12 +131,12 @@ mod tests {
         let default_cfg = BrowserConfig::default();
         assert_eq!(default_cfg.homepage, "golek://newtab");
         assert!(default_cfg.shields_enabled);
-        assert_eq!(default_cfg.language, "ar");
+        assert_eq!(default_cfg.language, "en");
         assert!(default_cfg.window_controls_visible);
 
         let json = serde_json::to_string(&default_cfg).unwrap();
         let decoded: BrowserConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.language, "ar");
+        assert_eq!(decoded.language, "en");
         assert_eq!(decoded.homepage, "golek://newtab");
     }
 }

@@ -1942,9 +1942,11 @@ impl BrowserWindow {
 
                     let hwnd = self.window.hwnd();
                     // SAFETY: hwnd is a valid Win32 window handle owned by self.window on the main UI thread.
+                    // We detach the subclass immediately after the synchronous popup closes so it never holds a dangling Menu pointer.
                     unsafe {
                         menu.attach_menu_subclass_for_hwnd(hwnd);
                         let _ = menu.show_context_menu_for_hwnd(hwnd, None);
+                        menu.detach_menu_subclass_from_hwnd(hwnd);
                     }
                 }
             }
@@ -2086,6 +2088,7 @@ impl BrowserWindow {
                     unsafe {
                         menu.attach_menu_subclass_for_hwnd(hwnd);
                         let _ = menu.show_context_menu_for_hwnd(hwnd, None);
+                        menu.detach_menu_subclass_from_hwnd(hwnd);
                     }
                 }
             }
@@ -2143,6 +2146,7 @@ impl BrowserWindow {
                     unsafe {
                         menu.attach_menu_subclass_for_hwnd(hwnd);
                         let _ = menu.show_context_menu_for_hwnd(hwnd, None);
+                        menu.detach_menu_subclass_from_hwnd(hwnd);
                     }
                 }
             }
@@ -2359,6 +2363,7 @@ impl BrowserWindow {
                     unsafe {
                         menu.attach_menu_subclass_for_hwnd(hwnd);
                         let _ = menu.show_context_menu_for_hwnd(hwnd, None);
+                        menu.detach_menu_subclass_from_hwnd(hwnd);
                     }
                 }
             }

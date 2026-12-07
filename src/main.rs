@@ -2,6 +2,8 @@
 
 use log::info;
 use std::env;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use tao::{
     event::{Event, WindowEvent},
@@ -14,8 +16,69 @@ use golek::{
     storage::StorageEngine,
 };
 
+fn init_logging() -> Option<std::path::PathBuf> {
+    let log_path = dirs::config_dir().map(|mut d| {
+        d.push("golek");
+        let _ = std::fs::create_dir_all(&d);
+        d.push("golek.log");
+        d
+    });
+
+    let log_file = log_path.as_ref().and_then(|p| {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(p)
+            .ok()
+    });
+    let shared_file = log_file.map(|f| Arc::new(Mutex::new(f)));
+
+    let file_for_logger = shared_file.clone();
+    let mut builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if let Some(file_arc) = file_for_logger {
+        builder.format(move |buf, record| {
+            let line = format!(
+                "[{} {} {}] {}\n",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                record.level(),
+                record.target(),
+                record.args()
+            );
+            if let Ok(mut f) = file_arc.lock() {
+                let _ = f.write_all(line.as_bytes());
+                let _ = f.flush();
+            }
+            write!(buf, "{}", line)
+        });
+    }
+    builder.init();
+
+    let file_for_panic = shared_file;
+    std::panic::set_hook(Box::new(move |panic_info| {
+        let msg = format!(
+            "[{} PANIC] {}\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            panic_info
+        );
+        if let Some(ref file_arc) = file_for_panic {
+            if let Ok(mut f) = file_arc.lock() {
+                let _ = f.write_all(msg.as_bytes());
+                let _ = f.flush();
+            }
+        }
+        eprintln!("{}", msg);
+    }));
+
+    log_path
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let log_path = init_logging();
+    if let Some(ref path) = log_path {
+        info!("Logging initialized at {}", path.display());
+    }
 
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "-v" || a == "--version") {

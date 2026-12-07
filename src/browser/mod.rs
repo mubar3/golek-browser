@@ -1,0 +1,2073 @@
+pub mod events;
+pub mod tab;
+
+use crate::browser::events::BrowserEvent;
+use crate::browser::tab::TabManager;
+use crate::config::BrowserConfig;
+use crate::protocol::InternalPages;
+use crate::shield::ShieldEngine;
+use crate::storage::StorageEngine;
+use crate::ui::CHROME_HTML;
+use log::{info, warn};
+use std::sync::{Arc, Mutex};
+use tao::{
+    dpi::LogicalSize,
+    event_loop::{EventLoopProxy, EventLoopWindowTarget},
+    window::{Window, WindowBuilder},
+};
+use wry::{http, PageLoadEvent, WebView, WebViewBuilder};
+
+#[cfg(target_os = "linux")]
+use gtk::prelude::*;
+#[cfg(target_os = "linux")]
+use tao::platform::unix::WindowExtUnix;
+#[cfg(target_os = "linux")]
+use wry::WebViewBuilderExtUnix;
+
+use std::path::{Path, PathBuf};
+
+pub struct BrowserWindow {
+    pub window: Window,
+    pub proxy: EventLoopProxy<BrowserEvent>,
+    pub toolbar_webview: WebView,
+    pub content_webview: WebView,
+    pub tab_manager: TabManager,
+    pub shield: Arc<Mutex<ShieldEngine>>,
+    pub storage: StorageEngine,
+    pub config: BrowserConfig,
+    pub zoom_level: f64,
+    pub is_fullscreen: bool,
+    pub decorations_enabled: bool,
+    pub show_window_controls: bool,
+    pub show_tab_close_buttons: bool,
+    pub current_language: crate::i18n::Language,
+    pub shared_lang: Arc<Mutex<crate::i18n::Language>>,
+    pub current_active_url: Arc<Mutex<String>>,
+    pub pending_browser_nav: Arc<Mutex<Option<String>>>,
+    pub _web_context: wry::WebContext,
+}
+
+impl BrowserWindow {
+    pub fn generate_random_hex_token() -> Result<String, getrandom::Error> {
+        let mut buf = [0u8; 16];
+        getrandom::getrandom(&mut buf)?;
+        Ok(buf.iter().map(|b| format!("{:02x}", b)).collect())
+    }
+
+    pub fn is_allowed_external_url(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        let Ok(parsed) = url::Url::parse(trimmed) else {
+            return false;
+        };
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return false;
+        }
+        let Some(host) = parsed.host() else {
+            return false;
+        };
+        match host {
+            url::Host::Domain(domain) => {
+                let d = domain.trim_end_matches('.').to_ascii_lowercase();
+                !d.is_empty() && d != "localhost" && !d.ends_with(".localhost")
+            }
+            url::Host::Ipv4(ip) => !ip.is_loopback() && !ip.is_unspecified(),
+            url::Host::Ipv6(ip) => {
+                if ip.is_loopback() || ip.is_unspecified() {
+                    return false;
+                }
+                if let Some(v4) = ip.to_ipv4_mapped() {
+                    if v4.is_loopback() || v4.is_unspecified() {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    pub fn sanitize_download_filename(raw: &str) -> String {
+        let stripped: String = raw
+            .chars()
+            .filter(|c| *c != '\0' && !c.is_control())
+            .collect();
+        let base = stripped
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches(['.', ' ']);
+        let sanitized: String = base
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                _ => c,
+            })
+            .collect();
+        let final_name = if sanitized.is_empty() {
+            "downloaded_file".to_string()
+        } else if sanitized.len() > 200 {
+            sanitized.chars().take(200).collect()
+        } else {
+            sanitized
+        };
+        final_name
+    }
+
+    pub fn is_dangerous_download(filename: &str, url: &str) -> bool {
+        const DANGEROUS_EXTS: &[&str] = &[
+            "exe", "msi", "msp", "bat", "cmd", "com", "scr", "pif", "vbs", "vbe",
+            "js", "jse", "wsf", "wsh", "ps1", "psm1", "hta", "cpl", "reg", "inf",
+            "lnk", "sh", "bash", "zsh", "csh", "ksh", "run", "bin", "appimage",
+            "deb", "rpm", "apk", "dmg", "pkg", "jar", "py", "pyc", "rb", "pl",
+            "elf", "so", "dll", "sys", "drv", "desktop",
+        ];
+
+        let has_dangerous_ext = |candidate: &str| -> bool {
+            Path::new(candidate)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .is_some_and(|ext| DANGEROUS_EXTS.contains(&ext.as_str()))
+        };
+
+        if has_dangerous_ext(filename) {
+            return true;
+        }
+
+        if let Ok(parsed) = url::Url::parse(url.trim()) {
+            if let Some(last_seg) = parsed.path_segments().and_then(|mut s| s.next_back()) {
+                if has_dangerous_ext(last_seg) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn load_content_url(&self, url: &str) {
+        *self.pending_browser_nav.lock().unwrap_or_else(|e| e.into_inner()) = Some(url.to_string());
+        if let Err(e) = self.content_webview.load_url(url) {
+            warn!("Failed to load URL {}: {}", url, e);
+        }
+    }
+    pub fn new(
+        event_loop: &EventLoopWindowTarget<BrowserEvent>,
+        proxy: EventLoopProxy<BrowserEvent>,
+        config: BrowserConfig,
+        shield: Arc<Mutex<ShieldEngine>>,
+        storage: StorageEngine,
+        initial_target_url: Option<String>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let window = WindowBuilder::new()
+            .with_title("Golek Browser")
+            .with_inner_size(LogicalSize::new(1280.0, 800.0))
+            .with_min_inner_size(LogicalSize::new(450.0, 350.0))
+            .with_decorations(config.decorations_visible)
+            .build(event_loop)?;
+
+        let initial_url = initial_target_url.unwrap_or_else(|| config.homepage.clone());
+        info!("Launching Golek Browser webview with initial homepage: {}", initial_url);
+        let current_language = crate::i18n::Language::from_code(&config.language);
+        let shared_lang = Arc::new(Mutex::new(current_language));
+        let current_active_url = Arc::new(Mutex::new(String::new()));
+        let pending_browser_nav = Arc::new(Mutex::new(Some(initial_url.clone())));
+
+        // --- Toolbar Webview Builder ---
+        let proxy_ipc = proxy.clone();
+        let toolbar_builder = WebViewBuilder::new()
+            .with_html(CHROME_HTML)
+            .with_ipc_handler(move |req: wry::http::Request<String>| {
+                #[derive(serde::Deserialize)]
+                #[allow(dead_code)]
+                struct IpcPayload {
+                    action: String,
+                    url: Option<String>,
+                    target: Option<String>,
+                    prompt: Option<String>,
+                    id: Option<usize>,
+                    from_id: Option<usize>,
+                    to_id: Option<usize>,
+                    index: Option<usize>,
+                    enabled: Option<bool>,
+                    x: Option<i32>,
+                    y: Option<i32>,
+                }
+
+                let msg = req.body();
+                if let Ok(payload) = serde_json::from_str::<IpcPayload>(msg) {
+                    match payload.action.as_str() {
+                        "navigate" => {
+                            if let Some(url) = payload.url {
+                                let _ = proxy_ipc.send_event(BrowserEvent::Navigate(url));
+                            }
+                        }
+                        "go_back" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::GoBack);
+                        }
+                        "go_forward" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::GoForward);
+                        }
+                        "reload" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::Reload);
+                        }
+                        "new_tab" => {
+                            let url = payload.url.unwrap_or_else(|| "golek://newtab".to_string());
+                            let _ = proxy_ipc.send_event(BrowserEvent::NewTab(url));
+                        }
+                        "close_tab" => {
+                            if let Some(id) = payload.id {
+                                let _ = proxy_ipc.send_event(BrowserEvent::CloseTab(id));
+                            }
+                        }
+                        "switch_tab" => {
+                            if let Some(id) = payload.id {
+                                let _ = proxy_ipc.send_event(BrowserEvent::SwitchTab(id));
+                            }
+                        }
+                        "toggle_shield" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::ToggleShield(payload.enabled));
+                        }
+                        "toggle_bookmark" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::ToggleBookmark);
+                        }
+                        "clear_history" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::ClearHistory);
+                        }
+                        "delete_bookmark" => {
+                            if let Some(id) = payload.id {
+                                let _ = proxy_ipc.send_event(BrowserEvent::DeleteBookmark(id as i64));
+                            }
+                        }
+                        "duplicate_tab" => {
+                            if let Some(id) = payload.id {
+                                let _ = proxy_ipc.send_event(BrowserEvent::DuplicateTab(id));
+                            }
+                        }
+                        "pin_tab" => {
+                            if let Some(id) = payload.id {
+                                let _ = proxy_ipc.send_event(BrowserEvent::PinTab(id));
+                            }
+                        }
+                        "close_other_tabs" => {
+                            if let Some(id) = payload.id {
+                                let _ = proxy_ipc.send_event(BrowserEvent::CloseOtherTabs(id));
+                            }
+                        }
+                        "reorder_tabs" => {
+                            if let (Some(f), Some(t)) = (payload.from_id, payload.to_id) {
+                                let _ = proxy_ipc.send_event(BrowserEvent::ReorderTabs(f, t));
+                            }
+                        }
+                        "next_tab" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::NextTab);
+                        }
+                        "prev_tab" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::PrevTab);
+                        }
+                        "switch_tab_index" => {
+                            if let Some(idx) = payload.index {
+                                let _ = proxy_ipc.send_event(BrowserEvent::SwitchTabIndex(idx));
+                            }
+                        }
+                        "open_menu" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::OpenMenu);
+                        }
+                        "open_shield_menu" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::OpenShieldMenu);
+                        }
+                        "open_tab_context" => {
+                            let coords = payload.x.and_then(|x| payload.y.map(|y| (x, y)));
+                            if let Some(id) = payload.id {
+                                let _ = proxy_ipc.send_event(BrowserEvent::OpenTabContextMenu(id, coords));
+                            }
+                        }
+                        "minimize_window" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::MinimizeWindow);
+                        }
+                        "maximize_window" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::MaximizeWindow);
+                        }
+                        "close_window" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::CloseWindow);
+                        }
+                        "drag_window" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::DragWindow);
+                        }
+                        "toggle_fullscreen" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::ToggleFullscreen);
+                        }
+                        "import_data" => {
+                            let target = payload.target.unwrap_or_else(|| "google-chrome".to_string());
+                            let _ = proxy_ipc.send_event(BrowserEvent::ImportData(target));
+                        }
+                        "open_gemini" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::OpenGemini);
+                        }
+                        "summarize_page" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::SummarizePage);
+                        }
+                        "google_login" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::OpenGoogleLogin);
+                        }
+                        "toggle_window_controls" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::ToggleWindowControls);
+                        }
+                        "toggle_tab_close" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::ToggleTabCloseButtons);
+                        }
+                        "close_tabs_to_right" => {
+                            if let Some(id) = payload.id {
+                                let _ = proxy_ipc.send_event(BrowserEvent::CloseTabsToRight(id));
+                            }
+                        }
+                        "reopen_closed_tab" => {
+                            let _ = proxy_ipc.send_event(BrowserEvent::ReopenClosedTab);
+                        }
+                        "open_tab_bar_context" => {
+                            let coords = payload.x.and_then(|x| payload.y.map(|y| (x, y)));
+                            let _ = proxy_ipc.send_event(BrowserEvent::OpenTabBarContextMenu(coords));
+                        }
+                        "set_language" => {
+                            if let Some(target) = payload.target {
+                                let _ = proxy_ipc.send_event(BrowserEvent::SetLanguage(target));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+        // --- Content Webview Builder ---
+        let proxy_load = proxy.clone();
+        let active_url_load = current_active_url.clone();
+        let on_page_load = move |event: PageLoadEvent, url: String| {
+            match event {
+                PageLoadEvent::Started => {
+                    let mut active = active_url_load.lock().unwrap_or_else(|e| e.into_inner());
+                    // Revoke internal status immediately if navigating away from golek://
+                    if active.to_ascii_lowercase().starts_with("golek://")
+                        && !url.trim().to_ascii_lowercase().starts_with("golek://")
+                    {
+                        active.clear();
+                    }
+                }
+                PageLoadEvent::Finished => {
+                    *active_url_load.lock().unwrap_or_else(|e| e.into_inner()) = url.clone();
+                    let _ = proxy_load.send_event(BrowserEvent::PageLoaded(url));
+                }
+            }
+        };
+
+        let proxy_title = proxy.clone();
+        let on_title = move |title: String| {
+            let _ = proxy_title.send_event(BrowserEvent::TitleChanged(title));
+        };
+
+        let secret_token = Self::generate_random_hex_token()
+            .map_err(|e| format!("Failed to generate cryptographic session token: {}", e))?;
+        let shortcut_token = Self::generate_random_hex_token()
+            .map_err(|e| format!("Failed to generate cryptographic shortcut token: {}", e))?;
+        let secret_token = Arc::new(secret_token);
+        let shortcut_token = Arc::new(shortcut_token);
+        let token_nav = secret_token.clone();
+        let shortcut_nav = shortcut_token.clone();
+
+        let shield_for_nav = shield.clone();
+        let proxy_nav = proxy.clone();
+        let active_url_nav = current_active_url.clone();
+        let pending_nav = pending_browser_nav.clone();
+        let on_navigate = move |url: String| -> bool {
+            let trimmed = url.trim();
+            let trimmed_lower = trimmed.to_ascii_lowercase();
+            let current_url = active_url_nav.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let is_internal = current_url.to_ascii_lowercase().starts_with("golek://");
+
+            if trimmed_lower.starts_with("golek-action://") {
+                if !is_internal {
+                    warn!("Security: blocked unauthorized golek-action:// navigation from external page: {}", current_url);
+                    return false;
+                }
+                let action_raw = &trimmed["golek-action://".len()..];
+                if let Ok(decoded) = percent_encoding::percent_decode_str(action_raw).decode_utf8() {
+                    Self::dispatch_content_ipc_str_with_shortcut(
+                        &decoded,
+                        &proxy_nav,
+                        is_internal,
+                        &token_nav,
+                        &shortcut_nav,
+                    );
+                }
+                return false;
+            }
+
+            let is_browser_initiated = {
+                let mut pending = pending_nav.lock().unwrap_or_else(|e| e.into_inner());
+                let matched = pending.as_deref().is_some_and(|p| {
+                    p == trimmed || p.trim_end_matches('/') == trimmed.trim_end_matches('/')
+                });
+                if matched {
+                    *pending = None;
+                }
+                matched
+            };
+
+            if is_browser_initiated {
+                if !(trimmed_lower.starts_with("http://")
+                    || trimmed_lower.starts_with("https://")
+                    || trimmed_lower.starts_with("golek://")
+                    || trimmed_lower.starts_with("file://"))
+                {
+                    warn!("Security: blocked unsafe browser-initiated scheme navigation to {}", url);
+                    return false;
+                }
+            } else if is_internal {
+                if !(trimmed_lower.starts_with("http://")
+                    || trimmed_lower.starts_with("https://")
+                    || trimmed_lower.starts_with("golek://"))
+                {
+                    warn!("Security: blocked disallowed scheme navigation from internal page: {}", url);
+                    return false;
+                }
+            } else if !Self::is_allowed_external_url(trimmed) {
+                warn!("Security: blocked unauthorized navigation to {} from external page {}", url, current_url);
+                return false;
+            }
+
+            if trimmed_lower.starts_with("golek://") || trimmed_lower.starts_with("file://") {
+                return true;
+            }
+
+            let source_url = if current_url.is_empty() { trimmed } else { &current_url };
+            let mut s = shield_for_nav.lock().unwrap_or_else(|e| e.into_inner());
+            if s.should_block(trimmed, source_url, "document") {
+                warn!("Golek Shield blocked navigation to: {}", url);
+                false
+            } else {
+                true
+            }
+        };
+
+        let proxy_dl_start = proxy.clone();
+        let shield_for_dl = shield.clone();
+        let active_url_dl = current_active_url.clone();
+        let on_dl_start = move |url: String, path: &mut PathBuf| -> bool {
+            // Note: A synchronous GTK modal dialog inside WebKitGTK's download_started callback
+            // risks main-loop re-entrancy and deadlocks, so confirmation is deferred; instead we
+            // enforce strict URL scheme/shield checks, filename sanitization, and an executable deny-list.
+            let url_lower = url.trim().to_ascii_lowercase();
+            if !(url_lower.starts_with("http://")
+                || url_lower.starts_with("https://")
+                || url_lower.starts_with("blob:"))
+            {
+                warn!("Security: blocked download from disallowed URL scheme: {}", url);
+                return false;
+            }
+
+            let source_url = active_url_dl.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let source_ref = if source_url.is_empty() { url.as_str() } else { source_url.as_str() };
+            {
+                let mut s = shield_for_dl.lock().unwrap_or_else(|e| e.into_inner());
+                if s.should_block(&url, source_ref, "other") {
+                    warn!("Golek Shield blocked download from: {}", url);
+                    return false;
+                }
+            }
+
+            let raw_filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("downloaded_file");
+            let filename = Self::sanitize_download_filename(raw_filename);
+
+            if Self::is_dangerous_download(&filename, &url) {
+                warn!("Security: blocked dangerous executable/script download '{}' from {}", filename, url);
+                return false;
+            }
+
+            let download_dir = dirs::download_dir().unwrap_or_else(|| {
+                dirs::home_dir().map(|h| h.join("Downloads")).unwrap_or_else(std::env::temp_dir)
+            });
+            let _ = std::fs::create_dir_all(&download_dir);
+
+            let mut target_path = download_dir.join(&filename);
+            if target_path.exists() || target_path.symlink_metadata().is_ok() {
+                let p = Path::new(&filename);
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
+                let ext = p.extension().and_then(|e| e.to_str()).map(|e| format!(".{}", e)).unwrap_or_default();
+                let mut counter = 1;
+                while target_path.exists() || target_path.symlink_metadata().is_ok() {
+                    target_path = download_dir.join(format!("{} ({}){}", stem, counter, ext));
+                    counter += 1;
+                }
+            }
+            *path = target_path.clone();
+            let _ = proxy_dl_start.send_event(BrowserEvent::DownloadStarted(url, path.clone()));
+            true
+        };
+
+        let proxy_dl_comp = proxy.clone();
+        let on_dl_comp = move |url: String, path: Option<PathBuf>, success: bool| {
+            let _ = proxy_dl_comp.send_event(BrowserEvent::DownloadCompleted(url, path, success));
+        };
+
+        let blocked_counter = shield.lock().unwrap_or_else(|e| e.into_inner()).blocked_counter();
+        let storage_for_protocol = storage.clone();
+        let proxy_content_ipc = proxy.clone();
+
+        let shortcuts_script = r#"
+            (function() {
+                const _ipcToken = "__SHORTCUT_TOKEN__";
+                const nativeIpcPost = (window.ipc && typeof window.ipc.postMessage === 'function')
+                    ? window.ipc.postMessage.bind(window.ipc)
+                    : (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ipc && typeof window.webkit.messageHandlers.ipc.postMessage === 'function')
+                        ? window.webkit.messageHandlers.ipc.postMessage.bind(window.webkit.messageHandlers.ipc)
+                        : null;
+                const _stringify = JSON.stringify;
+                const _create = Object.create;
+                const _parseInt = parseInt;
+                const _encodeURI = encodeURIComponent;
+
+                function sendContentIpc(action, extra) {
+                    if (!nativeIpcPost) return;
+                    const obj = _create(null);
+                    obj.action = action;
+                    obj.token = _ipcToken;
+                    if (extra) {
+                        if (extra.index !== undefined) obj.index = extra.index;
+                        if (extra.url !== undefined) obj.url = extra.url;
+                    }
+                    nativeIpcPost(_stringify(obj));
+                }
+
+                window.addEventListener('keydown', function(e) {
+                    if (!e.isTrusted) return;
+                    if (e.key === 'F11') {
+                        e.preventDefault();
+                        sendContentIpc('toggle_fullscreen');
+                    } else if (e.ctrlKey && e.key === 'Tab') {
+                        e.preventDefault();
+                        if (e.shiftKey) {
+                            sendContentIpc('prev_tab');
+                        } else {
+                            sendContentIpc('next_tab');
+                        }
+                    } else if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '9') {
+                        e.preventDefault();
+                        sendContentIpc('switch_tab_index', { index: _parseInt(e.key, 10) - 1 });
+                    } else if (e.ctrlKey && e.shiftKey && !e.altKey) {
+                        if (e.key === 't' || e.key === 'T') {
+                            e.preventDefault();
+                            sendContentIpc('reopen_closed_tab');
+                        } else if (e.key === 'g' || e.key === 'G') {
+                            e.preventDefault();
+                            sendContentIpc('open_gemini');
+                        }
+                    } else if (e.ctrlKey && !e.shiftKey && !e.altKey) {
+                        if (e.key === 't' || e.key === 'T') {
+                            e.preventDefault();
+                            sendContentIpc('new_tab');
+                        } else if (e.key === 'w' || e.key === 'W') {
+                            e.preventDefault();
+                            sendContentIpc('close_tab');
+                        } else if (e.key === 'r' || e.key === 'R') {
+                            e.preventDefault();
+                            sendContentIpc('reload');
+                        } else if (e.key === 'h' || e.key === 'H') {
+                            e.preventDefault();
+                            sendContentIpc('open_history');
+                        } else if (e.key === 'b' || e.key === 'B') {
+                            e.preventDefault();
+                            sendContentIpc('open_bookmarks');
+                        } else if (e.key === 'j' || e.key === 'J') {
+                            e.preventDefault();
+                            sendContentIpc('open_downloads');
+                        } else if (e.key === '=' || e.key === '+') {
+                            e.preventDefault();
+                            sendContentIpc('zoom_in');
+                        } else if (e.key === '-' || e.key === '_') {
+                            e.preventDefault();
+                            sendContentIpc('zoom_out');
+                        } else if (e.key === '0') {
+                            e.preventDefault();
+                            sendContentIpc('zoom_reset');
+                        }
+                    }
+                }, true);
+
+                // Floating Smart Action Bar on text selection
+                let selectionBar = null;
+                document.addEventListener('mouseup', function(e) {
+                    if (!e.isTrusted) return;
+                    const sel = window.getSelection();
+                    const text = sel ? sel.toString().trim() : '';
+                    if (text && text.length > 0) {
+                        if (!selectionBar) {
+                            selectionBar = document.createElement('div');
+                            selectionBar.id = 'golek-selection-bar';
+                            selectionBar.style.cssText = 'position:fixed; z-index:2147483647; background:#18191f; border:1px solid #00d2ff; border-radius:8px; padding:4px 8px; display:flex; gap:6px; box-shadow:0 8px 24px rgba(0,0,0,0.6); font-family:-apple-system,sans-serif; font-size:12px;';
+                            document.body.appendChild(selectionBar);
+                        }
+                        selectionBar.innerHTML = `
+                            <button id="golek-sel-search" style="background:#242731; border:none; color:#f0f2f5; padding:4px 8px; border-radius:5px; cursor:pointer; display:flex; align-items:center; gap:4px;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>Google</button>
+                            <button id="golek-sel-gemini" style="background:rgba(168,85,247,0.25); border:1px solid #a855f7; color:#d8b4fe; padding:4px 8px; border-radius:5px; cursor:pointer; display:flex; align-items:center; gap:4px;"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4z"/></svg>Ask Gemini</button>
+                            <button id="golek-sel-copy" style="background:#242731; border:none; color:#f0f2f5; padding:4px 8px; border-radius:5px; cursor:pointer; display:flex; align-items:center; gap:4px;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>Copy</button>
+                        `;
+                        const rect = sel.getRangeAt(0).getBoundingClientRect();
+                        selectionBar.style.top = Math.max(10, rect.top - 40) + 'px';
+                        selectionBar.style.left = Math.max(10, Math.min(window.innerWidth - 220, rect.left)) + 'px';
+                        selectionBar.style.display = 'flex';
+
+                        document.getElementById('golek-sel-search').onclick = (ev) => {
+                            if (!ev.isTrusted) return;
+                            sendContentIpc('navigate', { url: 'https://www.google.com/search?q=' + _encodeURI(text) });
+                            selectionBar.style.display = 'none';
+                        };
+                        document.getElementById('golek-sel-gemini').onclick = (ev) => {
+                            if (!ev.isTrusted) return;
+                            sendContentIpc('navigate', { url: 'https://gemini.google.com/app?q=' + _encodeURI(text) });
+                            selectionBar.style.display = 'none';
+                        };
+                        document.getElementById('golek-sel-copy').onclick = (ev) => {
+                            if (!ev.isTrusted) return;
+                            navigator.clipboard.writeText(text);
+                            selectionBar.style.display = 'none';
+                        };
+                    } else if (selectionBar) {
+                        selectionBar.style.display = 'none';
+                    }
+                });
+            })();
+        "#.replace("__SHORTCUT_TOKEN__", &shortcut_token);
+
+        let mut web_context = if config.incognito {
+            wry::WebContext::new(None)
+        } else {
+            let mut session_dir = dirs::config_dir().unwrap_or_else(|| {
+                dirs::home_dir().map(|h| h.join(".config")).unwrap_or_else(|| std::env::temp_dir().join("golek_config"))
+            });
+            session_dir.push("golek");
+            session_dir.push("session");
+            let _ = std::fs::create_dir_all(&session_dir);
+            wry::WebContext::new(Some(session_dir))
+        };
+
+        let shared_lang_for_proto = shared_lang.clone();
+        let token_ipc = secret_token.clone();
+        let shortcut_ipc = shortcut_token.clone();
+        let token_proto = secret_token.clone();
+        let content_builder = WebViewBuilder::new_with_web_context(&mut web_context)
+            .with_user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .with_url(&initial_url)
+            .with_devtools(!config.incognito)
+            .with_initialization_script(&shortcuts_script)
+            .with_ipc_handler(move |req: wry::http::Request<String>| {
+                let req_uri = req.uri().to_string();
+                // A request is internal ONLY if WebKit's request origin URI confirms it is golek://
+                let is_internal = req_uri.trim_start().to_ascii_lowercase().starts_with("golek://");
+                Self::dispatch_content_ipc_str_with_shortcut(
+                    req.body(),
+                    &proxy_content_ipc,
+                    is_internal,
+                    &token_ipc,
+                    &shortcut_ipc,
+                );
+            })
+            .with_on_page_load_handler(on_page_load)
+            .with_document_title_changed_handler(on_title)
+            .with_navigation_handler(on_navigate)
+            .with_download_started_handler(on_dl_start)
+            .with_download_completed_handler(on_dl_comp)
+            .with_custom_protocol("golek".into(), move |_id, req| {
+                use std::sync::atomic::Ordering;
+                let uri = req.uri().to_string();
+                let current_lang = *shared_lang_for_proto.lock().unwrap_or_else(|e| e.into_inner());
+                let stripped = uri.trim_start_matches("golek://");
+                let page = stripped.split(['/', '?', '#']).next().unwrap_or("newtab");
+                let csp_nonce = match Self::generate_random_hex_token() {
+                    Ok(n) => n,
+                    Err(e) => {
+                        warn!("Failed to generate CSP nonce: {}", e);
+                        return http::Response::builder()
+                            .status(500)
+                            .body(Vec::new())
+                            .unwrap_or_else(|_| http::Response::new(Vec::new()))
+                            .map(Into::into);
+                    }
+                };
+                let body = match page {
+                    "history" => InternalPages::render_history_with_nonce(&storage_for_protocol, current_lang, &token_proto, &csp_nonce),
+                    "bookmarks" => InternalPages::render_bookmarks_with_nonce(&storage_for_protocol, current_lang, &token_proto, &csp_nonce),
+                    "downloads" => InternalPages::render_downloads_with_nonce(&storage_for_protocol, current_lang, &token_proto, &csp_nonce),
+                    "settings" => InternalPages::render_settings_with_nonce(current_lang, &token_proto, &csp_nonce),
+                    _ => InternalPages::render_newtab_with_nonce(blocked_counter.load(Ordering::Relaxed), current_lang, &token_proto, &csp_nonce),
+                };
+                let csp_header = format!(
+                    "default-src 'none'; script-src 'nonce-{}'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action https://www.google.com;",
+                    csp_nonce
+                );
+
+                http::Response::builder()
+                    .header("content-type", "text/html; charset=utf-8")
+                    .header("Content-Security-Policy", csp_header)
+                    .header("X-Frame-Options", "DENY")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .status(200)
+                    .body(body.as_bytes().to_vec())
+                    .unwrap_or_else(|_| http::Response::new(Vec::new()))
+                    .map(Into::into)
+            });
+
+        // --- GTK Dual-Layer Packing on Linux ---
+        #[cfg(target_os = "linux")]
+        let (toolbar_webview, content_webview) = {
+            let vbox = window
+                .default_vbox()
+                .ok_or_else(|| "Failed to obtain GTK default vbox from Tao window".to_string())?;
+
+            let toolbar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            toolbar_box.set_size_request(-1, 82);
+
+            let content_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+
+            vbox.pack_start(&toolbar_box, false, false, 0);
+            vbox.pack_start(&content_box, true, true, 0);
+
+            toolbar_box.show_all();
+            content_box.show_all();
+
+            let tb = toolbar_builder.build_gtk(&toolbar_box)?;
+            let cb = content_builder.build_gtk(&content_box)?;
+            (tb, cb)
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let (toolbar_webview, content_webview) = {
+            let tb = toolbar_builder.build(&window)?;
+            let cb = content_builder.build(&window)?;
+            (tb, cb)
+        };
+
+        let tab_manager = TabManager::new(&initial_url);
+
+        let instance = Self {
+            window,
+            proxy,
+            toolbar_webview,
+            content_webview,
+            tab_manager,
+            shield,
+            storage,
+            decorations_enabled: config.decorations_visible,
+            show_window_controls: config.window_controls_visible,
+            show_tab_close_buttons: config.tab_close_visible,
+            config,
+            zoom_level: 1.0,
+            is_fullscreen: false,
+            current_language,
+            shared_lang,
+            current_active_url,
+            pending_browser_nav,
+            _web_context: web_context,
+        };
+
+        instance.sync_toolbar_state();
+
+        Ok(instance)
+    }
+
+    pub fn authorize_and_parse_content_ipc(
+        msg: &str,
+        is_internal: bool,
+        secret_token: &str,
+    ) -> Option<BrowserEvent> {
+        Self::authorize_and_parse_content_ipc_with_tokens(msg, is_internal, secret_token, None)
+    }
+
+    pub fn authorize_and_parse_content_ipc_with_tokens(
+        msg: &str,
+        is_internal: bool,
+        secret_token: &str,
+        shortcut_token: Option<&str>,
+    ) -> Option<BrowserEvent> {
+        #[derive(serde::Deserialize)]
+        struct ContentIpc {
+            action: String,
+            url: Option<String>,
+            target: Option<String>,
+            id: Option<i64>,
+            index: Option<usize>,
+            token: Option<String>,
+        }
+        let payload = serde_json::from_str::<ContentIpc>(msg).ok()?;
+        let has_valid_token = payload.token.as_deref() == Some(secret_token);
+        let has_shortcut_token = shortcut_token.is_some_and(|st| payload.token.as_deref() == Some(st));
+        let has_tier3_token = has_valid_token || has_shortcut_token;
+
+        match payload.action.as_str() {
+            // --- Tier 1: Privileged Admin Actions (Require BOTH is_internal == true AND has_valid_token == true) ---
+            "clear_history" => {
+                if !is_internal || !has_valid_token {
+                    warn!("Security: rejected unauthorized clear_history (is_internal: {}, has_token: {})", is_internal, has_valid_token);
+                    return None;
+                }
+                Some(BrowserEvent::ClearHistory)
+            }
+            "delete_bookmark" => {
+                if !is_internal || !has_valid_token {
+                    warn!("Security: rejected unauthorized delete_bookmark (is_internal: {}, has_token: {})", is_internal, has_valid_token);
+                    return None;
+                }
+                payload.id.map(BrowserEvent::DeleteBookmark)
+            }
+            "import_data" => {
+                if !is_internal || !has_valid_token {
+                    warn!("Security: rejected unauthorized import_data (is_internal: {}, has_token: {})", is_internal, has_valid_token);
+                    return None;
+                }
+                let target = payload.target.unwrap_or_else(|| "google-chrome".to_string());
+                Some(BrowserEvent::ImportData(target))
+            }
+            "google_login" => {
+                if !is_internal || !has_valid_token {
+                    warn!("Security: rejected unauthorized google_login (is_internal: {}, has_token: {})", is_internal, has_valid_token);
+                    return None;
+                }
+                Some(BrowserEvent::OpenGoogleLogin)
+            }
+            "toggle_window_controls" => {
+                if !is_internal || !has_valid_token {
+                    warn!("Security: rejected toggle_window_controls (is_internal: {}, has_token: {})", is_internal, has_valid_token);
+                    return None;
+                }
+                Some(BrowserEvent::ToggleWindowControls)
+            }
+            "toggle_tab_close" => {
+                if !is_internal || !has_valid_token {
+                    warn!("Security: rejected toggle_tab_close (is_internal: {}, has_token: {})", is_internal, has_valid_token);
+                    return None;
+                }
+                Some(BrowserEvent::ToggleTabCloseButtons)
+            }
+            "toggle_decorations" => {
+                if !is_internal || !has_valid_token {
+                    warn!("Security: rejected toggle_decorations (is_internal: {}, has_token: {})", is_internal, has_valid_token);
+                    return None;
+                }
+                Some(BrowserEvent::ToggleDecorations)
+            }
+            "set_language" => {
+                if !is_internal || !has_valid_token {
+                    warn!("Security: rejected set_language (is_internal: {}, has_token: {})", is_internal, has_valid_token);
+                    return None;
+                }
+                payload.target.map(BrowserEvent::SetLanguage)
+            }
+            "minimize_window" => {
+                if !is_internal || !has_valid_token { return None; }
+                Some(BrowserEvent::MinimizeWindow)
+            }
+            "maximize_window" => {
+                if !is_internal || !has_valid_token { return None; }
+                Some(BrowserEvent::MaximizeWindow)
+            }
+            "close_window" => {
+                if !is_internal || !has_valid_token { return None; }
+                Some(BrowserEvent::CloseWindow)
+            }
+
+            // --- Tier 2: Navigation (Allowlist for external callers; internal callers with secret token may also target golek://) ---
+            "navigate" => {
+                let url = payload.url?;
+                let trimmed = url.trim();
+                let trimmed_lower = trimmed.to_ascii_lowercase();
+                if is_internal && has_valid_token {
+                    if trimmed_lower.starts_with("golek://")
+                        || trimmed_lower.starts_with("http://")
+                        || trimmed_lower.starts_with("https://")
+                    {
+                        return Some(BrowserEvent::Navigate(url));
+                    }
+                    warn!("Security: blocked disallowed scheme navigation '{}' even from internal caller", url);
+                    return None;
+                }
+                if !Self::is_allowed_external_url(trimmed) {
+                    warn!("Security: blocked privileged or disallowed navigation to {} from unauthenticated/external origin", url);
+                    return None;
+                }
+                Some(BrowserEvent::Navigate(url))
+            }
+
+            // --- Tier 3: Browser UI Actions & Keyboard Shortcuts (Require valid session or shortcut token) ---
+            "open_history" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated open_history IPC");
+                    return None;
+                }
+                Some(BrowserEvent::Navigate("golek://history".into()))
+            }
+            "open_bookmarks" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated open_bookmarks IPC");
+                    return None;
+                }
+                Some(BrowserEvent::Navigate("golek://bookmarks".into()))
+            }
+            "open_downloads" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated open_downloads IPC");
+                    return None;
+                }
+                Some(BrowserEvent::Navigate("golek://downloads".into()))
+            }
+            "new_tab" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated new_tab IPC");
+                    return None;
+                }
+                Some(BrowserEvent::NewTab("golek://newtab".into()))
+            }
+            "close_tab" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated close_tab IPC");
+                    return None;
+                }
+                let id = payload.id.and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
+                Some(BrowserEvent::CloseTab(id))
+            }
+            "reload" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated reload IPC");
+                    return None;
+                }
+                Some(BrowserEvent::Reload)
+            }
+            "zoom_in" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated zoom_in IPC");
+                    return None;
+                }
+                Some(BrowserEvent::ZoomIn)
+            }
+            "zoom_out" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated zoom_out IPC");
+                    return None;
+                }
+                Some(BrowserEvent::ZoomOut)
+            }
+            "zoom_reset" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated zoom_reset IPC");
+                    return None;
+                }
+                Some(BrowserEvent::ZoomReset)
+            }
+            "toggle_fullscreen" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated toggle_fullscreen IPC");
+                    return None;
+                }
+                Some(BrowserEvent::ToggleFullscreen)
+            }
+            "next_tab" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated next_tab IPC");
+                    return None;
+                }
+                Some(BrowserEvent::NextTab)
+            }
+            "prev_tab" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated prev_tab IPC");
+                    return None;
+                }
+                Some(BrowserEvent::PrevTab)
+            }
+            "switch_tab_index" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated switch_tab_index IPC");
+                    return None;
+                }
+                payload.index.map(BrowserEvent::SwitchTabIndex)
+            }
+            "reopen_closed_tab" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated reopen_closed_tab IPC");
+                    return None;
+                }
+                Some(BrowserEvent::ReopenClosedTab)
+            }
+            "open_gemini" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated open_gemini IPC");
+                    return None;
+                }
+                Some(BrowserEvent::OpenGemini)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn dispatch_content_ipc_str(
+        msg: &str,
+        proxy: &EventLoopProxy<BrowserEvent>,
+        is_internal: bool,
+        secret_token: &str,
+    ) {
+        if let Some(event) = Self::authorize_and_parse_content_ipc(msg, is_internal, secret_token) {
+            let _ = proxy.send_event(event);
+        }
+    }
+
+    pub fn dispatch_content_ipc_str_with_shortcut(
+        msg: &str,
+        proxy: &EventLoopProxy<BrowserEvent>,
+        is_internal: bool,
+        secret_token: &str,
+        shortcut_token: &str,
+    ) {
+        if let Some(event) = Self::authorize_and_parse_content_ipc_with_tokens(
+            msg,
+            is_internal,
+            secret_token,
+            Some(shortcut_token),
+        ) {
+            let _ = proxy.send_event(event);
+        }
+    }
+
+    pub fn handle_event(&mut self, event: BrowserEvent) {
+        match event {
+            BrowserEvent::Navigate(raw_url) => {
+                let resolved = Self::resolve_url(&raw_url);
+                info!("Navigating to: {}", resolved);
+                self.load_content_url(&resolved);
+                if let Some(tab) = self.tab_manager.active_tab_mut() {
+                    tab.url = resolved;
+                }
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::PageLoaded(url) => {
+                info!("Page loaded: {}", url);
+                *self.current_active_url.lock().unwrap_or_else(|e| e.into_inner()) = url.clone();
+                if let Some(tab) = self.tab_manager.active_tab_mut() {
+                    tab.url = url.clone();
+                    tab.can_go_back = self.content_webview.can_go_back().unwrap_or(false);
+                    tab.can_go_forward = self.content_webview.can_go_forward().unwrap_or(false);
+                    // Record in history once when page load finishes
+                    if let Err(e) = self.storage.record_history(&url, &tab.title) {
+                        warn!("Failed to record history for {}: {}", url, e);
+                    }
+                }
+
+                // Inject cosmetic ad blocking CSS if available
+                let cosmetic_script = {
+                    let s = self.shield.lock().unwrap_or_else(|e| e.into_inner());
+                    s.generate_cosmetic_script(&url)
+                };
+                if let Some(script) = cosmetic_script {
+                    let _ = self.content_webview.evaluate_script(&script);
+                }
+
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::TitleChanged(title) => {
+                if let Some(tab) = self.tab_manager.active_tab_mut() {
+                    tab.title = title.clone();
+                    let url = tab.url.clone();
+                    if let Err(e) = self.storage.update_history_title(&url, &title) {
+                        warn!("Failed to update history title for {}: {}", url, e);
+                    }
+                }
+                let _ = self.window.set_title(&format!("{} - Golek", title));
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::GoBack => {
+                let _ = self.content_webview.go_back();
+            }
+            BrowserEvent::GoForward => {
+                let _ = self.content_webview.go_forward();
+            }
+            BrowserEvent::Reload => {
+                let _ = self.content_webview.reload();
+            }
+            BrowserEvent::NewTab(url) => {
+                let resolved = Self::resolve_url(&url);
+                let _id = self.tab_manager.new_tab(&resolved);
+                self.load_content_url(&resolved);
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::CloseTab(id) => {
+                let target_id = if id == 0 {
+                    self.tab_manager.active_id()
+                } else {
+                    id
+                };
+                let prev_active_id = self.tab_manager.active_id();
+                let was_active = target_id == prev_active_id;
+                if let Some(new_active_id) = self.tab_manager.close_tab(target_id) {
+                    if was_active {
+                        if let Some(tab_url) = self.tab_manager.tabs().iter().find(|t| t.id == new_active_id).map(|t| t.url.clone()) {
+                            self.load_content_url(&tab_url);
+                        }
+                    }
+                }
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::SwitchTab(id) => {
+                if id == self.tab_manager.active_id() {
+                    return;
+                }
+                if self.tab_manager.switch_tab(id) {
+                    if let Some(tab_url) = self.tab_manager.active_tab().map(|t| t.url.clone()) {
+                        self.load_content_url(&tab_url);
+                    }
+                }
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::ToggleShield(enabled_opt) => {
+                let mut s = self.shield.lock().unwrap_or_else(|e| e.into_inner());
+                let new_state = enabled_opt.unwrap_or(!s.is_enabled());
+                s.set_enabled(new_state);
+                info!("Golek Shields toggled to: {}", new_state);
+                drop(s);
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::ToggleBookmark => {
+                if let Some(tab) = self.tab_manager.active_tab() {
+                    let url = tab.url.clone();
+                    let title = tab.title.clone();
+                    if let Ok(is_bookmarked) = self.storage.is_bookmarked(&url) {
+                        if is_bookmarked {
+                            if let Err(e) = self.storage.delete_bookmark_by_url(&url) {
+                                warn!("Failed to delete bookmark by url {}: {}", url, e);
+                            }
+                        } else {
+                            if let Err(e) = self.storage.add_bookmark(&title, &url, None) {
+                                warn!("Failed to add bookmark {}: {}", url, e);
+                            }
+                        }
+                    }
+                }
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::ClearHistory => {
+                if let Err(e) = self.storage.clear_history() {
+                    warn!("Failed to clear history database: {}", e);
+                }
+                let _ = self.content_webview.clear_all_browsing_data();
+                self.tab_manager.clear_closed_tabs();
+                info!("Cleared browsing data, history, and closed tabs cache.");
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::DeleteBookmark(id) => {
+                if let Err(e) = self.storage.delete_bookmark(id) {
+                    warn!("Failed to delete bookmark id {}: {}", id, e);
+                }
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::ZoomIn => {
+                self.zoom_level = (self.zoom_level + 0.1).min(3.0);
+                let _ = self.content_webview.zoom(self.zoom_level);
+                info!("Zoom level changed to: {:.1}x", self.zoom_level);
+            }
+            BrowserEvent::ZoomOut => {
+                self.zoom_level = (self.zoom_level - 0.1).max(0.3);
+                let _ = self.content_webview.zoom(self.zoom_level);
+                info!("Zoom level changed to: {:.1}x", self.zoom_level);
+            }
+            BrowserEvent::ZoomReset => {
+                self.zoom_level = 1.0;
+                let _ = self.content_webview.zoom(1.0);
+                info!("Zoom level reset to 1.0x");
+            }
+            BrowserEvent::DownloadStarted(url, path) => {
+                info!("Download started for: {} -> {:?}", url, path);
+            }
+            BrowserEvent::DownloadCompleted(url, path_opt, success) => {
+                let filename = path_opt.as_ref()
+                    .and_then(|f| f.file_name())
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("file");
+                let path_str = path_opt.as_ref()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let status = if success { "completed" } else { "failed" };
+                if let Err(e) = self.storage.record_download_with_status(filename, &url, &path_str, status) {
+                    warn!("Failed to record download in storage: {}", e);
+                }
+                if success {
+                    info!("Download completed successfully: {}", path_str);
+                } else {
+                    warn!("Download failed for URL: {}", url);
+                }
+            }
+            BrowserEvent::RulesUpdated => {
+                if let Ok(updater) = crate::shield::updater::FilterUpdater::new() {
+                    if let Ok(local_rules) = updater.load_local_rules() {
+                        if !local_rules.is_empty() {
+                            self.shield.lock().unwrap_or_else(|e| e.into_inner()).load_rules(local_rules.lines());
+                            info!("Shield engine updated with fresh EasyList/EasyPrivacy rules.");
+                        }
+                    }
+                }
+            }
+            BrowserEvent::ToggleDecorations => {
+                self.decorations_enabled = !self.decorations_enabled;
+                self.config.decorations_visible = self.decorations_enabled;
+                if !self.config.incognito {
+                    let _ = self.config.save();
+                }
+                self.window.set_decorations(self.decorations_enabled);
+                info!("Window decorations toggled to: {}", self.decorations_enabled);
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::MinimizeWindow => {
+                self.window.set_minimized(true);
+            }
+            BrowserEvent::MaximizeWindow => {
+                let is_max = !self.window.is_maximized();
+                self.window.set_maximized(is_max);
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::CloseWindow => {
+                if !self.config.incognito {
+                    let _ = self.config.save();
+                }
+                std::process::exit(0);
+            }
+            BrowserEvent::DragWindow => {
+                let _ = self.window.drag_window();
+            }
+            BrowserEvent::ToggleFullscreen => {
+                self.is_fullscreen = !self.is_fullscreen;
+                let mode = if self.is_fullscreen {
+                    Some(tao::window::Fullscreen::Borderless(None))
+                } else {
+                    None
+                };
+                self.window.set_fullscreen(mode);
+                info!("Fullscreen toggled to: {}", self.is_fullscreen);
+            }
+            BrowserEvent::OpenMenu => {
+                #[cfg(target_os = "linux")]
+                {
+                    let lang = self.current_language;
+                    let menu = gtk::Menu::new();
+
+                    let item_newtab = gtk::MenuItem::with_label(lang.new_tab());
+                    let proxy_c = self.proxy.clone();
+                    item_newtab.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::NewTab("golek://newtab".into()));
+                    });
+                    menu.append(&item_newtab);
+
+                    let item_reopen = gtk::MenuItem::with_label(lang.reopen_closed_tab());
+                    let proxy_c = self.proxy.clone();
+                    item_reopen.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::ReopenClosedTab);
+                    });
+                    menu.append(&item_reopen);
+
+                    let item_history = gtk::MenuItem::with_label(lang.history());
+                    let proxy_c = self.proxy.clone();
+                    item_history.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::Navigate("golek://history".into()));
+                    });
+                    menu.append(&item_history);
+
+                    let item_bookmarks = gtk::MenuItem::with_label(lang.bookmarks());
+                    let proxy_c = self.proxy.clone();
+                    item_bookmarks.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::Navigate("golek://bookmarks".into()));
+                    });
+                    menu.append(&item_bookmarks);
+
+                    let item_downloads = gtk::MenuItem::with_label(lang.downloads());
+                    let proxy_c = self.proxy.clone();
+                    item_downloads.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::Navigate("golek://downloads".into()));
+                    });
+                    menu.append(&item_downloads);
+
+                    menu.append(&gtk::SeparatorMenuItem::new());
+
+                    let item_import = gtk::MenuItem::with_label(lang.import_data());
+                    let proxy_c = self.proxy.clone();
+                    item_import.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::Navigate("golek://settings".into()));
+                    });
+                    menu.append(&item_import);
+
+                    let item_google = gtk::MenuItem::with_label(lang.google_login());
+                    let proxy_c = self.proxy.clone();
+                    item_google.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::OpenGoogleLogin);
+                    });
+                    menu.append(&item_google);
+
+                    let item_gemini = gtk::MenuItem::with_label(lang.gemini_ai());
+                    let proxy_c = self.proxy.clone();
+                    item_gemini.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::OpenGemini);
+                    });
+                    menu.append(&item_gemini);
+
+                    menu.append(&gtk::SeparatorMenuItem::new());
+
+                    let item_win_controls = gtk::CheckMenuItem::with_label(lang.toggle_window_controls());
+                    item_win_controls.set_active(self.show_window_controls);
+                    let proxy_c = self.proxy.clone();
+                    item_win_controls.connect_toggled(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::ToggleWindowControls);
+                    });
+                    menu.append(&item_win_controls);
+
+                    let item_tab_close = gtk::CheckMenuItem::with_label(lang.toggle_tab_close_btn());
+                    item_tab_close.set_active(self.show_tab_close_buttons);
+                    let proxy_c = self.proxy.clone();
+                    item_tab_close.connect_toggled(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::ToggleTabCloseButtons);
+                    });
+                    menu.append(&item_tab_close);
+
+                    let item_decor = gtk::CheckMenuItem::with_label(lang.toggle_system_titlebar());
+                    item_decor.set_active(self.decorations_enabled);
+                    let proxy_c = self.proxy.clone();
+                    item_decor.connect_toggled(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::ToggleDecorations);
+                    });
+                    menu.append(&item_decor);
+
+                    menu.append(&gtk::SeparatorMenuItem::new());
+
+                    let item_lang = gtk::MenuItem::with_label(lang.switch_language());
+                    let proxy_c = self.proxy.clone();
+                    let target_code = if lang.is_rtl() { "en" } else { "ar" };
+                    item_lang.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::SetLanguage(target_code.into()));
+                    });
+                    menu.append(&item_lang);
+
+                    let item_settings = gtk::MenuItem::with_label(lang.settings());
+                    let proxy_c = self.proxy.clone();
+                    item_settings.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::Navigate("golek://settings".into()));
+                    });
+                    menu.append(&item_settings);
+
+                    menu.append(&gtk::SeparatorMenuItem::new());
+
+                    let item_exit = gtk::MenuItem::with_label(lang.exit_browser());
+                    let proxy_c = self.proxy.clone();
+                    item_exit.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::CloseWindow);
+                    });
+                    menu.append(&item_exit);
+
+                    let gtk_win = self.window.gtk_window();
+                    menu.show_all();
+                    menu.popup_at_widget(gtk_win.upcast_ref::<gtk::Widget>(), gtk::gdk::Gravity::NorthEast, gtk::gdk::Gravity::NorthEast, None);
+                }
+            }
+            BrowserEvent::OpenTabContextMenu(tab_id, _coords) => {
+                #[cfg(target_os = "linux")]
+                {
+                    let lang = self.current_language;
+                    let menu = gtk::Menu::new();
+
+                    let item_newtab = gtk::MenuItem::with_label(lang.new_tab());
+                    let proxy_c = self.proxy.clone();
+                    item_newtab.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::NewTab("golek://newtab".into()));
+                    });
+                    menu.append(&item_newtab);
+
+                    let item_reload = gtk::MenuItem::with_label(lang.reload());
+                    let proxy_c = self.proxy.clone();
+                    item_reload.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::Reload);
+                    });
+                    menu.append(&item_reload);
+
+                    let item_dup = gtk::MenuItem::with_label(lang.duplicate_tab());
+                    let proxy_c = self.proxy.clone();
+                    item_dup.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::DuplicateTab(tab_id));
+                    });
+                    menu.append(&item_dup);
+
+                    let is_pinned = self.tab_manager.tabs().iter().find(|t| t.id == tab_id).map(|t| t.is_pinned).unwrap_or(false);
+                    let pin_label = if is_pinned { lang.unpin_tab() } else { lang.pin_tab() };
+                    let item_pin = gtk::MenuItem::with_label(pin_label);
+                    let proxy_c = self.proxy.clone();
+                    item_pin.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::PinTab(tab_id));
+                    });
+                    menu.append(&item_pin);
+
+                    let item_reopen = gtk::MenuItem::with_label(lang.reopen_closed_tab());
+                    let proxy_c = self.proxy.clone();
+                    item_reopen.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::ReopenClosedTab);
+                    });
+                    menu.append(&item_reopen);
+
+                    menu.append(&gtk::SeparatorMenuItem::new());
+
+                    let item_close = gtk::MenuItem::with_label(lang.close_tab());
+                    let proxy_c = self.proxy.clone();
+                    item_close.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::CloseTab(tab_id));
+                    });
+                    menu.append(&item_close);
+
+                    let item_close_others = gtk::MenuItem::with_label(lang.close_other_tabs());
+                    let proxy_c = self.proxy.clone();
+                    item_close_others.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::CloseOtherTabs(tab_id));
+                    });
+                    menu.append(&item_close_others);
+
+                    let item_close_right = gtk::MenuItem::with_label(lang.close_tabs_to_right());
+                    let proxy_c = self.proxy.clone();
+                    item_close_right.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::CloseTabsToRight(tab_id));
+                    });
+                    menu.append(&item_close_right);
+
+                    menu.append(&gtk::SeparatorMenuItem::new());
+
+                    let item_win_controls = gtk::CheckMenuItem::with_label(lang.toggle_window_controls());
+                    item_win_controls.set_active(self.show_window_controls);
+                    let proxy_c = self.proxy.clone();
+                    item_win_controls.connect_toggled(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::ToggleWindowControls);
+                    });
+                    menu.append(&item_win_controls);
+
+                    let item_tab_close = gtk::CheckMenuItem::with_label(lang.toggle_tab_close_btn());
+                    item_tab_close.set_active(self.show_tab_close_buttons);
+                    let proxy_c = self.proxy.clone();
+                    item_tab_close.connect_toggled(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::ToggleTabCloseButtons);
+                    });
+                    menu.append(&item_tab_close);
+
+                    let item_decor = gtk::CheckMenuItem::with_label(lang.toggle_system_titlebar());
+                    item_decor.set_active(self.decorations_enabled);
+                    let proxy_c = self.proxy.clone();
+                    item_decor.connect_toggled(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::ToggleDecorations);
+                    });
+                    menu.append(&item_decor);
+
+                    let gtk_win = self.window.gtk_window();
+                    menu.show_all();
+                    menu.popup_at_widget(gtk_win.upcast_ref::<gtk::Widget>(), gtk::gdk::Gravity::NorthWest, gtk::gdk::Gravity::NorthWest, None);
+                }
+            }
+            BrowserEvent::OpenShieldMenu => {
+                #[cfg(target_os = "linux")]
+                {
+                    let lang = self.current_language;
+                    let menu = gtk::Menu::new();
+                    let (enabled, count) = {
+                        let s = self.shield.lock().unwrap_or_else(|e| e.into_inner());
+                        (s.is_enabled(), s.get_blocked_count())
+                    };
+
+                    let shield_title = if lang.is_rtl() { "درع الحماية والخصوصية" } else { "Shield Protection" };
+                    let item_status = gtk::CheckMenuItem::with_label(shield_title);
+                    item_status.set_active(enabled);
+                    let proxy_c = self.proxy.clone();
+                    item_status.connect_toggled(move |item| {
+                        let _ = proxy_c.send_event(BrowserEvent::ToggleShield(Some(item.is_active())));
+                    });
+                    menu.append(&item_status);
+
+                    let count_label = if lang.is_rtl() {
+                        format!("العناصر المحجوبة: {}", count)
+                    } else {
+                        format!("Trackers & Ads Blocked: {}", count)
+                    };
+                    let item_count = gtk::MenuItem::with_label(&count_label);
+                    item_count.set_sensitive(false);
+                    menu.append(&item_count);
+
+                    menu.append(&gtk::SeparatorMenuItem::new());
+
+                    let settings_label = if lang.is_rtl() { "فتح إعدادات الدرع والقواعد" } else { "Open Shield Settings" };
+                    let item_settings = gtk::MenuItem::with_label(settings_label);
+                    let proxy_c = self.proxy.clone();
+                    item_settings.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::Navigate("golek://settings".into()));
+                    });
+                    menu.append(&item_settings);
+
+                    let gtk_win = self.window.gtk_window();
+                    menu.show_all();
+                    menu.popup_at_widget(gtk_win.upcast_ref::<gtk::Widget>(), gtk::gdk::Gravity::NorthEast, gtk::gdk::Gravity::NorthEast, None);
+                }
+            }
+            BrowserEvent::DuplicateTab(id) => {
+                if let Some(new_id) = self.tab_manager.duplicate_tab(id) {
+                    if let Some(tab_url) = self.tab_manager.tabs().iter().find(|t| t.id == new_id).map(|t| t.url.clone()) {
+                        self.load_content_url(&tab_url);
+                    }
+                    self.sync_toolbar_state();
+                }
+            }
+            BrowserEvent::PinTab(id) => {
+                let _ = self.tab_manager.toggle_pin_tab(id);
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::CloseOtherTabs(id) => {
+                let prev_active_id = self.tab_manager.active_id();
+                self.tab_manager.close_other_tabs(id);
+                if prev_active_id != id {
+                    if let Some(tab_url) = self.tab_manager.active_tab().map(|t| t.url.clone()) {
+                        self.load_content_url(&tab_url);
+                    }
+                }
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::ReorderTabs(from_id, to_id) => {
+                self.tab_manager.reorder_tabs(from_id, to_id);
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::NextTab => {
+                let new_active_id = self.tab_manager.next_tab();
+                if let Some(tab_url) = self.tab_manager.tabs().iter().find(|t| t.id == new_active_id).map(|t| t.url.clone()) {
+                    self.load_content_url(&tab_url);
+                }
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::PrevTab => {
+                let new_active_id = self.tab_manager.prev_tab();
+                if let Some(tab_url) = self.tab_manager.tabs().iter().find(|t| t.id == new_active_id).map(|t| t.url.clone()) {
+                    self.load_content_url(&tab_url);
+                }
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::SwitchTabIndex(index) => {
+                let prev_active_id = self.tab_manager.active_id();
+                if let Some(new_active_id) = self.tab_manager.switch_to_index(index) {
+                    if prev_active_id != new_active_id {
+                        if let Some(tab_url) = self.tab_manager.tabs().iter().find(|t| t.id == new_active_id).map(|t| t.url.clone()) {
+                            self.load_content_url(&tab_url);
+                        }
+                    }
+                    self.sync_toolbar_state();
+                }
+            }
+            BrowserEvent::ImportData(browser_id) => {
+                info!("Starting background import from: {}", browser_id);
+                let storage_clone = self.storage.clone();
+                let proxy_clone = self.proxy.clone();
+                let browser_id_clone = browser_id.clone();
+                std::thread::spawn(move || {
+                    let summary = crate::importer::BrowserImporter::import_from_browser(&browser_id_clone, &storage_clone);
+                    let _ = proxy_clone.send_event(BrowserEvent::ImportFinished(summary));
+                });
+            }
+            BrowserEvent::ImportFinished(summary) => {
+                info!("Import finished: {} bookmarks, {} history items", summary.bookmarks_imported, summary.history_imported);
+                let json = serde_json::to_string(&summary).unwrap_or_default();
+                let script = format!("if (window.golekOnImportFinished) {{ window.golekOnImportFinished({}); }}", json);
+                let _ = self.toolbar_webview.evaluate_script(&script);
+                let active_url = self.current_active_url.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if active_url.to_ascii_lowercase().starts_with("golek://") {
+                    let _ = self.content_webview.evaluate_script(&script);
+                }
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::SetLanguage(lang_code) => {
+                self.current_language = crate::i18n::Language::from_code(&lang_code);
+                *self.shared_lang.lock().unwrap_or_else(|e| e.into_inner()) = self.current_language;
+                self.config.language = self.current_language.code().to_string();
+                if !self.config.incognito {
+                    let _ = self.config.save();
+                }
+                info!("Language changed to: {:?}", self.current_language);
+                if let Some(tab_url) = self.tab_manager.active_tab().map(|t| t.url.clone()) {
+                    if tab_url.to_ascii_lowercase().starts_with("golek://") {
+                        self.load_content_url(&tab_url);
+                    }
+                }
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::OpenGemini => {
+                let _ = self.handle_event(BrowserEvent::NewTab("https://gemini.google.com".into()));
+            }
+            BrowserEvent::SummarizePage => {
+                let js = r#"
+                    if (window.golekTriggerSummary) {
+                        window.golekTriggerSummary();
+                    }
+                "#;
+                let _ = self.toolbar_webview.evaluate_script(js);
+            }
+            BrowserEvent::OpenGoogleLogin => {
+                let _ = self.handle_event(BrowserEvent::NewTab("https://accounts.google.com/".into()));
+            }
+            BrowserEvent::ToggleWindowControls => {
+                self.show_window_controls = !self.show_window_controls;
+                self.config.window_controls_visible = self.show_window_controls;
+                if !self.config.incognito {
+                    let _ = self.config.save();
+                }
+                info!("Toggled window caption controls to: {}", self.show_window_controls);
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::ToggleTabCloseButtons => {
+                self.show_tab_close_buttons = !self.show_tab_close_buttons;
+                self.config.tab_close_visible = self.show_tab_close_buttons;
+                if !self.config.incognito {
+                    let _ = self.config.save();
+                }
+                info!("Toggled tab close buttons to: {}", self.show_tab_close_buttons);
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::CloseTabsToRight(id) => {
+                let prev_active_id = self.tab_manager.active_id();
+                self.tab_manager.close_tabs_to_right(id);
+                let new_active_id = self.tab_manager.active_id();
+                if prev_active_id != new_active_id {
+                    if let Some(tab_url) = self.tab_manager.active_tab().map(|t| t.url.clone()) {
+                        self.load_content_url(&tab_url);
+                    }
+                }
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::ReopenClosedTab => {
+                if let Some(new_id) = self.tab_manager.reopen_closed_tab() {
+                    if let Some(tab_url) = self.tab_manager.tabs().iter().find(|t| t.id == new_id).map(|t| t.url.clone()) {
+                        self.load_content_url(&tab_url);
+                    }
+                    self.sync_toolbar_state();
+                }
+            }
+            BrowserEvent::OpenTabBarContextMenu(_coords) => {
+                #[cfg(target_os = "linux")]
+                {
+                    let lang = self.current_language;
+                    let menu = gtk::Menu::new();
+
+                    let item_newtab = gtk::MenuItem::with_label(lang.new_tab());
+                    let proxy_c = self.proxy.clone();
+                    item_newtab.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::NewTab("golek://newtab".into()));
+                    });
+                    menu.append(&item_newtab);
+
+                    let item_reopen = gtk::MenuItem::with_label(lang.reopen_closed_tab());
+                    let proxy_c = self.proxy.clone();
+                    item_reopen.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::ReopenClosedTab);
+                    });
+                    menu.append(&item_reopen);
+
+                    menu.append(&gtk::SeparatorMenuItem::new());
+
+                    let item_win_controls = gtk::CheckMenuItem::with_label(lang.toggle_window_controls());
+                    item_win_controls.set_active(self.show_window_controls);
+                    let proxy_c = self.proxy.clone();
+                    item_win_controls.connect_toggled(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::ToggleWindowControls);
+                    });
+                    menu.append(&item_win_controls);
+
+                    let item_tab_close = gtk::CheckMenuItem::with_label(lang.toggle_tab_close_btn());
+                    item_tab_close.set_active(self.show_tab_close_buttons);
+                    let proxy_c = self.proxy.clone();
+                    item_tab_close.connect_toggled(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::ToggleTabCloseButtons);
+                    });
+                    menu.append(&item_tab_close);
+
+                    let item_decor = gtk::CheckMenuItem::with_label(lang.toggle_system_titlebar());
+                    item_decor.set_active(self.decorations_enabled);
+                    let proxy_c = self.proxy.clone();
+                    item_decor.connect_toggled(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::ToggleDecorations);
+                    });
+                    menu.append(&item_decor);
+
+                    menu.append(&gtk::SeparatorMenuItem::new());
+
+                    let item_settings = gtk::MenuItem::with_label(lang.settings());
+                    let proxy_c = self.proxy.clone();
+                    item_settings.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::Navigate("golek://settings".into()));
+                    });
+                    menu.append(&item_settings);
+
+                    let gtk_win = self.window.gtk_window();
+                    menu.show_all();
+                    menu.popup_at_widget(gtk_win.upcast_ref::<gtk::Widget>(), gtk::gdk::Gravity::NorthWest, gtk::gdk::Gravity::NorthWest, None);
+                }
+            }
+        }
+    }
+
+    pub fn sync_toolbar_state(&self) {
+        let (current_url, can_back, can_forward) = if let Some(tab) = self.tab_manager.active_tab() {
+            (tab.url.clone(), tab.can_go_back, tab.can_go_forward)
+        } else {
+            ("golek://newtab".to_string(), false, false)
+        };
+
+        let is_bookmarked = self.storage.is_bookmarked(&current_url).unwrap_or(false);
+        let (shield_enabled, blocked_count) = {
+            let s = self.shield.lock().unwrap_or_else(|e| e.into_inner());
+            (s.is_enabled(), s.get_blocked_count())
+        };
+
+        let is_secure = current_url.starts_with("https://") || current_url.starts_with("golek://");
+        let tabs_json = serde_json::Value::Array(self.tab_manager.get_tab_json_list());
+
+        let payload = serde_json::json!({
+            "url": current_url,
+            "can_go_back": can_back,
+            "can_go_forward": can_forward,
+            "blocked_count": blocked_count,
+            "shields_enabled": shield_enabled,
+            "is_bookmarked": is_bookmarked,
+            "is_secure": is_secure,
+            "decorations_enabled": self.decorations_enabled,
+            "show_window_controls": self.show_window_controls,
+            "show_tab_close_buttons": self.show_tab_close_buttons,
+            "is_maximized": self.window.is_maximized(),
+            "language": self.current_language.code(),
+            "tabs": tabs_json,
+        });
+
+        let script = format!("if (window.golekUpdate) {{ window.golekUpdate({}); }}", payload);
+        let _ = self.toolbar_webview.evaluate_script(&script);
+    }
+
+    pub fn resolve_url(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let trimmed_lower = trimmed.to_lowercase();
+        if trimmed_lower.starts_with("golek://") {
+            trimmed.to_string()
+        } else if trimmed_lower.starts_with("http://") || trimmed_lower.starts_with("https://") || trimmed_lower.starts_with("file://") {
+            trimmed.to_string()
+        } else if trimmed_lower == "localhost"
+            || trimmed_lower.starts_with("localhost:")
+            || trimmed_lower.starts_with("localhost/")
+            || trimmed_lower == "127.0.0.1"
+            || trimmed_lower.starts_with("127.0.0.1:")
+            || trimmed_lower.starts_with("127.0.0.1/") {
+            format!("http://{}", trimmed)
+        } else if trimmed.contains('.') && !trimmed.contains(' ') {
+            if trimmed.starts_with('.') || trimmed.ends_with('.') {
+                let encoded: String = percent_encoding::utf8_percent_encode(trimmed, percent_encoding::NON_ALPHANUMERIC).to_string();
+                format!("https://www.google.com/search?q={}", encoded)
+            } else {
+                format!("https://{}", trimmed)
+            }
+        } else {
+            let encoded: String = percent_encoding::utf8_percent_encode(trimmed, percent_encoding::NON_ALPHANUMERIC).to_string();
+            format!("https://www.google.com/search?q={}", encoded)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_url_schemes() {
+        assert_eq!(BrowserWindow::resolve_url("golek://newtab"), "golek://newtab");
+        assert_eq!(BrowserWindow::resolve_url("https://example.com"), "https://example.com");
+        assert_eq!(BrowserWindow::resolve_url("http://example.com"), "http://example.com");
+        assert_eq!(BrowserWindow::resolve_url("file:///tmp/test.html"), "file:///tmp/test.html");
+    }
+
+    #[test]
+    fn test_resolve_url_domain() {
+        assert_eq!(BrowserWindow::resolve_url("github.com"), "https://github.com");
+        assert_eq!(BrowserWindow::resolve_url("crates.io"), "https://crates.io");
+    }
+
+    #[test]
+    fn test_resolve_url_localhost_and_casing() {
+        assert_eq!(BrowserWindow::resolve_url("localhost"), "http://localhost");
+        assert_eq!(BrowserWindow::resolve_url("localhost:3000"), "http://localhost:3000");
+        assert_eq!(BrowserWindow::resolve_url("localhost/dashboard"), "http://localhost/dashboard");
+        assert_eq!(BrowserWindow::resolve_url("127.0.0.1:8080"), "http://127.0.0.1:8080");
+        assert_eq!(BrowserWindow::resolve_url("HTTPS://EXAMPLE.COM"), "HTTPS://EXAMPLE.COM");
+        assert_eq!(BrowserWindow::resolve_url(".."), "https://www.google.com/search?q=%2E%2E");
+    }
+
+    #[test]
+    fn test_resolve_url_search_queries() {
+        assert_eq!(
+            BrowserWindow::resolve_url("rust programming"),
+            "https://www.google.com/search?q=rust%20programming"
+        );
+        let arabic_res = BrowserWindow::resolve_url("متصفح جوليك");
+        assert!(arabic_res.starts_with("https://www.google.com/search?q="));
+        assert!(arabic_res.contains("%D9%85%D8%AA%D8%B5%D9%81%D8%AD"));
+
+        let symbol_res = BrowserWindow::resolve_url("c++ & rust #code");
+        // Verify # and & are percent-encoded
+        assert!(!symbol_res["https://www.google.com/search?q=".len()..].contains('&'));
+        assert!(!symbol_res["https://www.google.com/search?q=".len()..].contains('#'));
+    }
+
+    #[test]
+    fn test_ipc_privilege_separation_external_rejected() {
+        let token = "test_secret_token_123456";
+
+        // Even with a valid token, external callers (is_internal = false) MUST be rejected for privileged admin actions
+        let clear_req = format!(r#"{{"action":"clear_history","token":"{}"}}"#, token);
+        assert!(BrowserWindow::authorize_and_parse_content_ipc(&clear_req, false, token).is_none());
+
+        let del_bm_req = format!(r#"{{"action":"delete_bookmark","id":42,"token":"{}"}}"#, token);
+        assert!(BrowserWindow::authorize_and_parse_content_ipc(&del_bm_req, false, token).is_none());
+
+        let import_req = format!(r#"{{"action":"import_data","target":"brave","token":"{}"}}"#, token);
+        assert!(BrowserWindow::authorize_and_parse_content_ipc(&import_req, false, token).is_none());
+
+        let login_req = format!(r#"{{"action":"google_login","token":"{}"}}"#, token);
+        assert!(BrowserWindow::authorize_and_parse_content_ipc(&login_req, false, token).is_none());
+
+        let lang_req = format!(r#"{{"action":"set_language","target":"en","token":"{}"}}"#, token);
+        assert!(BrowserWindow::authorize_and_parse_content_ipc(&lang_req, false, token).is_none());
+    }
+
+    #[test]
+    fn test_ipc_privileged_internal_accepted() {
+        let token = "test_secret_token_123456";
+
+        // Internal caller (is_internal = true) with valid token is authorized for admin actions
+        let clear_req = format!(r#"{{"action":"clear_history","token":"{}"}}"#, token);
+        match BrowserWindow::authorize_and_parse_content_ipc(&clear_req, true, token) {
+            Some(BrowserEvent::ClearHistory) => {}
+            other => panic!("Expected ClearHistory event, got: {:?}", other),
+        }
+
+        let del_bm_req = format!(r#"{{"action":"delete_bookmark","id":42,"token":"{}"}}"#, token);
+        match BrowserWindow::authorize_and_parse_content_ipc(&del_bm_req, true, token) {
+            Some(BrowserEvent::DeleteBookmark(42)) => {}
+            other => panic!("Expected DeleteBookmark(42), got: {:?}", other),
+        }
+
+        let import_req = format!(r#"{{"action":"import_data","target":"firefox","token":"{}"}}"#, token);
+        match BrowserWindow::authorize_and_parse_content_ipc(&import_req, true, token) {
+            Some(BrowserEvent::ImportData(t)) => assert_eq!(t, "firefox"),
+            other => panic!("Expected ImportData(firefox), got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_ipc_privileged_internal_rejected_without_token_or_race() {
+        let token = "test_secret_token_123456";
+
+        // Internal origin (even if spoofed by async navigation race) without valid token MUST be rejected
+        let clear_no_token = r#"{"action":"clear_history"}"#;
+        assert!(BrowserWindow::authorize_and_parse_content_ipc(clear_no_token, true, token).is_none());
+
+        let clear_wrong_token = r#"{"action":"clear_history","token":"attacker_guessed_token"}"#;
+        assert!(BrowserWindow::authorize_and_parse_content_ipc(clear_wrong_token, true, token).is_none());
+
+        let del_bm_no_token = r#"{"action":"delete_bookmark","id":42}"#;
+        assert!(BrowserWindow::authorize_and_parse_content_ipc(del_bm_no_token, true, token).is_none());
+
+        let import_no_token = r#"{"action":"import_data","target":"firefox"}"#;
+        assert!(BrowserWindow::authorize_and_parse_content_ipc(import_no_token, true, token).is_none());
+    }
+
+    #[test]
+    fn test_ipc_navigate_scheme_blocking() {
+        let token = "test_secret_token_123456";
+
+        // Dangerous / privileged schemes blocked for external callers even without/with tokens
+        let dangerous_schemes = [
+            "file:///etc/passwd",
+            "FILE:///home/user/.ssh/id_rsa",
+            "golek://history",
+            "GOLEK://bookmarks",
+            "golek-action://%7B%22action%22%3A%22clear_history%22%7D",
+            "javascript:alert(document.cookie)",
+            "data:text/html,<h1>XSS</h1>",
+        ];
+
+        for url in dangerous_schemes {
+            let msg = format!(r#"{{"action":"navigate","url":"{}"}}"#, url);
+            assert!(
+                BrowserWindow::authorize_and_parse_content_ipc(&msg, false, token).is_none(),
+                "Expected navigation to '{}' from external origin to be blocked",
+                url
+            );
+        }
+
+        // Safe web navigation allowed from external caller
+        let safe_msg = r#"{"action":"navigate","url":"https://rust-lang.org"}"#;
+        match BrowserWindow::authorize_and_parse_content_ipc(safe_msg, false, token) {
+            Some(BrowserEvent::Navigate(u)) => assert_eq!(u, "https://rust-lang.org"),
+            other => panic!("Expected Navigate to https://rust-lang.org, got: {:?}", other),
+        }
+
+        // Internal caller with valid token navigating to golek:// allowed
+        let internal_golek_msg = format!(r#"{{"action":"navigate","url":"golek://history","token":"{}"}}"#, token);
+        match BrowserWindow::authorize_and_parse_content_ipc(&internal_golek_msg, true, token) {
+            Some(BrowserEvent::Navigate(u)) => assert_eq!(u, "golek://history"),
+            other => panic!("Expected Navigate to golek://history, got: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_ipc_token_validation() {
+        let token = "secret_valid_token_xyz";
+        let invalid_token = "attacker_fake_token_abc";
+
+        let clear_valid = format!(r#"{{"action":"clear_history","token":"{}"}}"#, token);
+        assert!(matches!(
+            BrowserWindow::authorize_and_parse_content_ipc(&clear_valid, true, token),
+            Some(BrowserEvent::ClearHistory)
+        ));
+
+        let clear_invalid = format!(r#"{{"action":"clear_history","token":"{}"}}"#, invalid_token);
+        assert!(BrowserWindow::authorize_and_parse_content_ipc(&clear_invalid, true, token).is_none());
+
+        let clear_missing = r#"{"action":"clear_history"}"#;
+        assert!(BrowserWindow::authorize_and_parse_content_ipc(clear_missing, true, token).is_none());
+    }
+
+    #[test]
+    fn test_ipc_tier3_requires_token_and_shortcut_token_isolated() {
+        let secret_token = "secret_admin_token";
+        let shortcut_token = "shortcut_only_token";
+
+        let tier3_actions = [
+            r#"{"action":"toggle_fullscreen"}"#,
+            r#"{"action":"close_tab"}"#,
+            r#"{"action":"next_tab"}"#,
+            r#"{"action":"prev_tab"}"#,
+            r#"{"action":"switch_tab_index","index":0}"#,
+            r#"{"action":"reopen_closed_tab"}"#,
+            r#"{"action":"open_gemini"}"#,
+            r#"{"action":"new_tab"}"#,
+            r#"{"action":"reload"}"#,
+            r#"{"action":"open_history"}"#,
+            r#"{"action":"open_bookmarks"}"#,
+            r#"{"action":"open_downloads"}"#,
+            r#"{"action":"zoom_in"}"#,
+            r#"{"action":"zoom_out"}"#,
+            r#"{"action":"zoom_reset"}"#,
+        ];
+
+        for msg in tier3_actions {
+            assert!(
+                BrowserWindow::authorize_and_parse_content_ipc_with_tokens(
+                    msg,
+                    false,
+                    secret_token,
+                    Some(shortcut_token)
+                )
+                .is_none(),
+                "Expected unauthenticated Tier 3 action '{}' to be rejected",
+                msg
+            );
+        }
+
+        // Valid shortcut_token authorizes Tier 3 even on external pages
+        let fs_msg = format!(r#"{{"action":"toggle_fullscreen","token":"{}"}}"#, shortcut_token);
+        assert!(matches!(
+            BrowserWindow::authorize_and_parse_content_ipc_with_tokens(
+                &fs_msg,
+                false,
+                secret_token,
+                Some(shortcut_token)
+            ),
+            Some(BrowserEvent::ToggleFullscreen)
+        ));
+
+        // shortcut_token MUST NOT authorize Tier 1 admin actions or golek:// navigation even if is_internal=true
+        let admin_with_shortcut = format!(r#"{{"action":"clear_history","token":"{}"}}"#, shortcut_token);
+        assert!(BrowserWindow::authorize_and_parse_content_ipc_with_tokens(
+            &admin_with_shortcut,
+            true,
+            secret_token,
+            Some(shortcut_token)
+        )
+        .is_none());
+
+        let internal_nav_with_shortcut = format!(
+            r#"{{"action":"navigate","url":"golek://settings","token":"{}"}}"#,
+            shortcut_token
+        );
+        assert!(BrowserWindow::authorize_and_parse_content_ipc_with_tokens(
+            &internal_nav_with_shortcut,
+            true,
+            secret_token,
+            Some(shortcut_token)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_external_url_allowlist_and_loopback_blocking() {
+        let token = "test_secret";
+        let blocked_external = [
+            "http://localhost:3000",
+            "https://LOCALHOST/admin",
+            "http://sub.localhost:8080",
+            "http://127.0.0.1:8080/api",
+            "http://127.0.1",
+            "http://2130706433",
+            "http://[::1]:8080/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://0.0.0.0:8000/",
+            "about:blank",
+            "blob:https://example.com/123",
+            "ftp://example.com/file",
+            "localhost:3000",
+        ];
+
+        for url in blocked_external {
+            assert!(!BrowserWindow::is_allowed_external_url(url), "Expected '{}' to be blocked", url);
+            let msg = format!(r#"{{"action":"navigate","url":"{}"}}"#, url);
+            assert!(
+                BrowserWindow::authorize_and_parse_content_ipc(&msg, false, token).is_none(),
+                "Expected IPC navigate to '{}' from external caller to be blocked",
+                url
+            );
+        }
+
+        assert!(BrowserWindow::is_allowed_external_url("https://example.com/path?q=1"));
+        assert!(BrowserWindow::is_allowed_external_url("HTTP://RUST-LANG.ORG"));
+    }
+
+    #[test]
+    fn test_download_sanitization_and_executable_blocking() {
+        assert_eq!(BrowserWindow::sanitize_download_filename("../../etc/passwd"), "passwd");
+        assert_eq!(BrowserWindow::sanitize_download_filename("..\\..\\evil.exe"), "evil.exe");
+        assert_eq!(BrowserWindow::sanitize_download_filename(".bashrc"), "bashrc");
+        assert_eq!(BrowserWindow::sanitize_download_filename("foo\0bar.txt"), "foobar.txt");
+        assert_eq!(BrowserWindow::sanitize_download_filename("..."), "downloaded_file");
+
+        assert!(BrowserWindow::is_dangerous_download("payload.exe", "https://example.com/payload.exe"));
+        assert!(BrowserWindow::is_dangerous_download("invoice.pdf.exe", "https://example.com/dl"));
+        assert!(BrowserWindow::is_dangerous_download("install.sh", "https://example.com/install.sh"));
+        assert!(BrowserWindow::is_dangerous_download("app.desktop", "https://example.com/app.desktop"));
+        assert!(BrowserWindow::is_dangerous_download("downloaded_file", "https://example.com/drop.ps1"));
+        assert!(!BrowserWindow::is_dangerous_download("report.pdf", "https://example.com/report.pdf"));
+        assert!(!BrowserWindow::is_dangerous_download("archive.zip", "https://example.com/archive.zip"));
+    }
+
+    #[test]
+    fn test_generate_random_hex_token() {
+        let t1 = BrowserWindow::generate_random_hex_token().expect("getrandom works");
+        let t2 = BrowserWindow::generate_random_hex_token().expect("getrandom works");
+        assert_eq!(t1.len(), 32);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+    }
+}

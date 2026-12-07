@@ -1,0 +1,16 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Golek Browser
+Name[ar]=متصفح جوليك
+GenericName=Web Browser
+GenericName[ar]=متصفح الويب
+Comment=Ultra-fast, privacy-first desktop web browser engineered in Rust
+Comment[ar]=متصفح ويب فائق السرعة مبني بلغة رست مع حماية متقدمة للخصوصية
+Exec=golek %u
+Icon=golek
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=golek

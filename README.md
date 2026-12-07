@@ -42,7 +42,7 @@
 
 - **Zero-Bloat Performance (Performa Tinggi & Hemat Memori):** Biner natif terkompilasi (~8MB) dengan penggunaan RAM minimal saat diam (25–40MB dibanding 400MB+ pada Chromium/Electron).
 - **Golek Shield (Pelindung Iklan & Pelacak):** Mesin resmi Brave `adblock-rust` yang mendukung EasyList, EasyPrivacy, penyembunyian elemen kosmetik, serta penghitung telemetri terblokir secara real-time.
-- **Chrome CSD & Tab Strip (Bilah Jendela & Tab Modern):** Client-Side Decorations (CSD) presisi tinggi, dukungan drag jendela penuh, pin tab, duplikasi tab, pengurutan tab, serta pemulihan tab tertutup (`Ctrl+Shift+T`).
+- **Chrome CSD & Tab Strip (Bilah Jendela & Tab Modern):** Client-Side Decorations (CSD) presisi tinggi, dukungan drag jendela penuh, pin tab, duplikasi tab, pengurutan tab, pemulihan tab tertutup (`Ctrl+Shift+T`), serta opsi **Keep Active in Background** (klik kanan tab) agar tab tertentu (seperti YouTube/musik/chat) tetap berjalan dengan `WebView` terpisah sementara tab biasa berbagi 1 `WebView` hemat RAM.
 - **SQLite Storage Engine (Mesin Penyimpanan Lokal SQLite WAL):** SQLite tertanam dengan Write-Ahead Logging untuk riwayat, markah (bookmarks), dan pelacakan unduhan yang cepat.
 - **1-Click Browser Data Migration (Migrasi Data Sekali Klik):** Impor profil secara mudah dari Google Chrome, Brave, Mozilla Firefox, Microsoft Edge, dan Chromium.
 - **Trilingual Localization & International Layout (Inggris, Indonesia & Jawa):** Mendukung Bahasa Inggris (`en`), Bahasa Indonesia (`id`), dan Basa Jawa (`jv`) dengan tata letak internasional kiri-ke-kanan (`ltr`) yang konsisten dan bersih.
@@ -244,7 +244,7 @@ cd golek
 # 2. Jalankan rangkaian uji otomatis
 cargo test --locked
 
-# 3. Bangun biner rilis Windows (golek.exe)
+# 3. Bangun biner rilis Windows (golek.exe tanpa jendela CMD & sudah tertanam ikon aplikasi)
 cargo build --release --locked
 
 # 4. Jalankan Golek Browser

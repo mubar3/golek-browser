@@ -29,15 +29,29 @@ use muda::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenu
 #[cfg(target_os = "windows")]
 use tao::platform::windows::WindowExtWindows;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const TOOLBAR_HEIGHT: f64 = 82.0;
+
+pub struct ContentSlot {
+    pub webview: WebView,
+    pub active_url: Arc<Mutex<String>>,
+    pub pending_browser_nav: Arc<Mutex<Option<String>>>,
+    pub owner_tab_id: Arc<Mutex<Option<usize>>>,
+    #[cfg(target_os = "linux")]
+    pub stack_name: String,
+}
 
 pub struct BrowserWindow {
     pub window: Window,
     pub proxy: EventLoopProxy<BrowserEvent>,
     pub toolbar_webview: WebView,
-    pub content_webview: WebView,
+    pub shared_content: ContentSlot,
+    pub dedicated_webviews: HashMap<usize, ContentSlot>,
+    #[cfg(target_os = "linux")]
+    pub content_stack: gtk::Stack,
+    pub next_slot_id: usize,
     pub tab_manager: TabManager,
     pub shield: Arc<Mutex<ShieldEngine>>,
     pub storage: StorageEngine,
@@ -49,9 +63,10 @@ pub struct BrowserWindow {
     pub show_tab_close_buttons: bool,
     pub current_language: crate::i18n::Language,
     pub shared_lang: Arc<Mutex<crate::i18n::Language>>,
-    pub current_active_url: Arc<Mutex<String>>,
-    pub pending_browser_nav: Arc<Mutex<Option<String>>>,
-    pub _web_context: wry::WebContext,
+    pub secret_token: Arc<String>,
+    pub shortcut_token: Arc<String>,
+    pub shortcuts_script: String,
+    pub web_context: wry::WebContext,
 }
 
 impl BrowserWindow {
@@ -232,12 +247,421 @@ impl BrowserWindow {
         false
     }
 
-    fn load_content_url(&self, url: &str) {
+    fn active_slot(&self) -> &ContentSlot {
+        self.dedicated_webviews
+            .get(&self.tab_manager.active_id())
+            .unwrap_or(&self.shared_content)
+    }
+
+    fn slot_for_tab(&self, tab_id: usize) -> &ContentSlot {
+        self.dedicated_webviews
+            .get(&tab_id)
+            .unwrap_or(&self.shared_content)
+    }
+
+    fn load_slot_url(slot: &ContentSlot, url: &str) {
         let target = Self::to_webview_url(url);
-        *self.pending_browser_nav.lock().unwrap_or_else(|e| e.into_inner()) = Some(target.clone());
-        if let Err(e) = self.content_webview.load_url(&target) {
+        *slot
+            .pending_browser_nav
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(target.clone());
+        if let Err(e) = slot.webview.load_url(&target) {
             warn!("Failed to load URL {}: {}", target, e);
         }
+    }
+
+    fn load_content_url(&self, url: &str) {
+        Self::load_slot_url(self.active_slot(), url);
+    }
+
+    fn show_active_webview(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.content_stack
+                .set_visible_child_name(&self.active_slot().stack_name);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let active_id = self.tab_manager.active_id();
+            let active_is_dedicated = self.dedicated_webviews.contains_key(&active_id);
+            let _ = self.shared_content.webview.set_visible(!active_is_dedicated);
+            for (id, slot) in &self.dedicated_webviews {
+                let _ = slot.webview.set_visible(*id == active_id);
+            }
+            self.update_webview_bounds();
+        }
+    }
+
+    fn activate_tab_view(&self, tab_id: usize) {
+        self.show_active_webview();
+        if !self.dedicated_webviews.contains_key(&tab_id) {
+            if let Some(tab_url) = self.tab_manager.tab_by_id(tab_id).map(|t| t.url.clone()) {
+                Self::load_slot_url(&self.shared_content, &tab_url);
+            }
+        }
+    }
+
+    fn drop_dedicated_slot(&mut self, tab_id: usize) {
+        if let Some(slot) = self.dedicated_webviews.remove(&tab_id) {
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(child) = self.content_stack.child_by_name(&slot.stack_name) {
+                    self.content_stack.remove(&child);
+                }
+            }
+            drop(slot);
+        }
+    }
+
+    fn cleanup_removed_dedicated_tabs(&mut self) {
+        let stale_ids: Vec<usize> = self
+            .dedicated_webviews
+            .keys()
+            .copied()
+            .filter(|id| {
+                self.tab_manager
+                    .tab_by_id(*id)
+                    .map(|t| !t.keep_alive)
+                    .unwrap_or(true)
+            })
+            .collect();
+        for id in stale_ids {
+            self.drop_dedicated_slot(id);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_content_slot_raw(
+        window: &Window,
+        #[cfg(target_os = "linux")] content_stack: &gtk::Stack,
+        web_context: &mut wry::WebContext,
+        proxy: &EventLoopProxy<BrowserEvent>,
+        shield: &Arc<Mutex<ShieldEngine>>,
+        storage: &StorageEngine,
+        shared_lang: &Arc<Mutex<crate::i18n::Language>>,
+        secret_token: &Arc<String>,
+        shortcut_token: &Arc<String>,
+        shortcuts_script: &str,
+        incognito: bool,
+        initial_url: &str,
+        owner_tab_id: Option<usize>,
+        slot_id: usize,
+        visible: bool,
+    ) -> Result<ContentSlot, Box<dyn std::error::Error>> {
+        let initial_webview_url = Self::to_webview_url(initial_url);
+        let active_url = Arc::new(Mutex::new(String::new()));
+        let pending_browser_nav = Arc::new(Mutex::new(Some(initial_webview_url.clone())));
+        let owner_tab = Arc::new(Mutex::new(owner_tab_id));
+
+        let proxy_load = proxy.clone();
+        let active_url_load = active_url.clone();
+        let owner_load = owner_tab.clone();
+        let on_page_load = move |event: PageLoadEvent, url: String| match event {
+            PageLoadEvent::Started => {
+                let mut active = active_url_load.lock().unwrap_or_else(|e| e.into_inner());
+                if Self::is_internal_url(&active) && !Self::is_internal_url(&url) {
+                    active.clear();
+                }
+            }
+            PageLoadEvent::Finished => {
+                let normalized = Self::normalize_internal_url(&url);
+                *active_url_load.lock().unwrap_or_else(|e| e.into_inner()) = normalized.clone();
+                let owner = *owner_load.lock().unwrap_or_else(|e| e.into_inner());
+                let ev = match owner {
+                    Some(tid) => BrowserEvent::TabPageLoaded(tid, normalized),
+                    None => BrowserEvent::PageLoaded(normalized),
+                };
+                let _ = proxy_load.send_event(ev);
+            }
+        };
+
+        let proxy_title = proxy.clone();
+        let owner_title = owner_tab.clone();
+        let on_title = move |title: String| {
+            let owner = *owner_title.lock().unwrap_or_else(|e| e.into_inner());
+            let ev = match owner {
+                Some(tid) => BrowserEvent::TabTitleChanged(tid, title),
+                None => BrowserEvent::TitleChanged(title),
+            };
+            let _ = proxy_title.send_event(ev);
+        };
+
+        let token_nav = secret_token.clone();
+        let shortcut_nav = shortcut_token.clone();
+        let shield_for_nav = shield.clone();
+        let proxy_nav = proxy.clone();
+        let active_url_nav = active_url.clone();
+        let pending_nav = pending_browser_nav.clone();
+        let on_navigate = move |url: String| -> bool {
+            let trimmed = url.trim();
+            let trimmed_lower = trimmed.to_ascii_lowercase();
+            let current_url = active_url_nav.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let is_internal = Self::is_internal_url(&current_url);
+
+            if trimmed_lower.starts_with("golek-action://") {
+                if !is_internal {
+                    warn!("Security: blocked unauthorized golek-action:// navigation from external page: {}", current_url);
+                    return false;
+                }
+                let action_raw = &trimmed["golek-action://".len()..];
+                if let Ok(decoded) = percent_encoding::percent_decode_str(action_raw).decode_utf8() {
+                    Self::dispatch_content_ipc_str_with_shortcut(
+                        &decoded,
+                        &proxy_nav,
+                        is_internal,
+                        &token_nav,
+                        &shortcut_nav,
+                    );
+                }
+                return false;
+            }
+
+            let is_browser_initiated = {
+                let mut pending = pending_nav.lock().unwrap_or_else(|e| e.into_inner());
+                let matched = pending.as_deref().is_some_and(|p| {
+                    p == trimmed || p.trim_end_matches('/') == trimmed.trim_end_matches('/')
+                });
+                if matched {
+                    *pending = None;
+                }
+                matched
+            };
+
+            if is_browser_initiated {
+                if !(trimmed_lower.starts_with("http://")
+                    || trimmed_lower.starts_with("https://")
+                    || trimmed_lower.starts_with("golek://")
+                    || trimmed_lower.starts_with("file://"))
+                {
+                    warn!("Security: blocked unsafe browser-initiated scheme navigation to {}", url);
+                    return false;
+                }
+            } else if is_internal {
+                if !(trimmed_lower.starts_with("http://")
+                    || trimmed_lower.starts_with("https://")
+                    || trimmed_lower.starts_with("golek://"))
+                {
+                    warn!("Security: blocked disallowed scheme navigation from internal page: {}", url);
+                    return false;
+                }
+            } else if !Self::is_allowed_external_url(trimmed) {
+                warn!("Security: blocked unauthorized navigation to {} from external page {}", url, current_url);
+                return false;
+            }
+
+            if Self::is_internal_url(trimmed) || trimmed_lower.starts_with("file://") {
+                return true;
+            }
+
+            let source_url = if current_url.is_empty() { trimmed } else { &current_url };
+            let mut s = shield_for_nav.lock().unwrap_or_else(|e| e.into_inner());
+            if s.should_block(trimmed, source_url, "document") {
+                warn!("Golek Shield blocked navigation to: {}", url);
+                false
+            } else {
+                true
+            }
+        };
+
+        let proxy_dl_start = proxy.clone();
+        let shield_for_dl = shield.clone();
+        let active_url_dl = active_url.clone();
+        let on_dl_start = move |url: String, path: &mut PathBuf| -> bool {
+            let url_lower = url.trim().to_ascii_lowercase();
+            if !(url_lower.starts_with("http://")
+                || url_lower.starts_with("https://")
+                || url_lower.starts_with("blob:"))
+            {
+                warn!("Security: blocked download from disallowed URL scheme: {}", url);
+                return false;
+            }
+
+            let source_url = active_url_dl.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let source_ref = if source_url.is_empty() { url.as_str() } else { source_url.as_str() };
+            {
+                let mut s = shield_for_dl.lock().unwrap_or_else(|e| e.into_inner());
+                if s.should_block(&url, source_ref, "other") {
+                    warn!("Golek Shield blocked download from: {}", url);
+                    return false;
+                }
+            }
+
+            let raw_filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("downloaded_file");
+            let filename = Self::sanitize_download_filename(raw_filename);
+
+            if Self::is_dangerous_download(&filename, &url) {
+                warn!("Security: blocked dangerous executable/script download '{}' from {}", filename, url);
+                return false;
+            }
+
+            let download_dir = dirs::download_dir().unwrap_or_else(|| {
+                dirs::home_dir().map(|h| h.join("Downloads")).unwrap_or_else(std::env::temp_dir)
+            });
+            let _ = std::fs::create_dir_all(&download_dir);
+
+            let mut target_path = download_dir.join(&filename);
+            if target_path.exists() || target_path.symlink_metadata().is_ok() {
+                let p = Path::new(&filename);
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
+                let ext = p.extension().and_then(|e| e.to_str()).map(|e| format!(".{}", e)).unwrap_or_default();
+                let mut counter = 1;
+                while target_path.exists() || target_path.symlink_metadata().is_ok() {
+                    target_path = download_dir.join(format!("{} ({}){}", stem, counter, ext));
+                    counter += 1;
+                }
+            }
+            *path = target_path.clone();
+            let _ = proxy_dl_start.send_event(BrowserEvent::DownloadStarted(url, path.clone()));
+            true
+        };
+
+        let proxy_dl_comp = proxy.clone();
+        let on_dl_comp = move |url: String, path: Option<PathBuf>, success: bool| {
+            let _ = proxy_dl_comp.send_event(BrowserEvent::DownloadCompleted(url, path, success));
+        };
+
+        let blocked_counter = shield.lock().unwrap_or_else(|e| e.into_inner()).blocked_counter();
+        let storage_for_protocol = storage.clone();
+        let proxy_content_ipc = proxy.clone();
+        let shared_lang_for_proto = shared_lang.clone();
+        let token_ipc = secret_token.clone();
+        let shortcut_ipc = shortcut_token.clone();
+        let token_proto = secret_token.clone();
+
+        let content_builder = WebViewBuilder::new_with_web_context(web_context)
+            .with_user_agent(Self::default_user_agent())
+            .with_url(&initial_webview_url)
+            .with_devtools(!incognito)
+            .with_initialization_script(shortcuts_script)
+            .with_ipc_handler(move |req: wry::http::Request<String>| {
+                let req_uri = req.uri().to_string();
+                let is_internal = Self::is_internal_url(&req_uri);
+                Self::dispatch_content_ipc_str_with_shortcut(
+                    req.body(),
+                    &proxy_content_ipc,
+                    is_internal,
+                    &token_ipc,
+                    &shortcut_ipc,
+                );
+            })
+            .with_on_page_load_handler(on_page_load)
+            .with_document_title_changed_handler(on_title)
+            .with_navigation_handler(on_navigate)
+            .with_download_started_handler(on_dl_start)
+            .with_download_completed_handler(on_dl_comp)
+            .with_custom_protocol("golek".into(), move |_id, req| {
+                use std::sync::atomic::Ordering;
+                let uri = req.uri().to_string();
+                let current_lang = *shared_lang_for_proto.lock().unwrap_or_else(|e| e.into_inner());
+                let page = Self::extract_internal_page(&uri);
+                let csp_nonce = match Self::generate_random_hex_token() {
+                    Ok(n) => n,
+                    Err(e) => {
+                        warn!("Failed to generate CSP nonce: {}", e);
+                        return http::Response::builder()
+                            .status(500)
+                            .body(Vec::new())
+                            .unwrap_or_else(|_| http::Response::new(Vec::new()))
+                            .map(Into::into);
+                    }
+                };
+                let body = match page {
+                    "history" => InternalPages::render_history_with_nonce(&storage_for_protocol, current_lang, &token_proto, &csp_nonce),
+                    "bookmarks" => InternalPages::render_bookmarks_with_nonce(&storage_for_protocol, current_lang, &token_proto, &csp_nonce),
+                    "downloads" => InternalPages::render_downloads_with_nonce(&storage_for_protocol, current_lang, &token_proto, &csp_nonce),
+                    "settings" => InternalPages::render_settings_with_nonce(current_lang, &token_proto, &csp_nonce),
+                    _ => InternalPages::render_newtab_with_nonce(blocked_counter.load(Ordering::Relaxed), current_lang, &token_proto, &csp_nonce),
+                };
+                let csp_header = format!(
+                    "default-src 'none'; script-src 'nonce-{}'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action https://www.google.com;",
+                    csp_nonce
+                );
+
+                http::Response::builder()
+                    .header("content-type", "text/html; charset=utf-8")
+                    .header("Content-Security-Policy", csp_header)
+                    .header("X-Frame-Options", "DENY")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .status(200)
+                    .body(body.as_bytes().to_vec())
+                    .unwrap_or_else(|_| http::Response::new(Vec::new()))
+                    .map(Into::into)
+            });
+
+        #[cfg(target_os = "linux")]
+        {
+            let _ = window;
+            let stack_name = format!("slot_{}", slot_id);
+            let child_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            content_stack.add_named(&child_box, &stack_name);
+            child_box.show_all();
+            let webview = content_builder.build_gtk(&child_box)?;
+            if visible {
+                content_stack.set_visible_child_name(&stack_name);
+            }
+            Ok(ContentSlot {
+                webview,
+                active_url,
+                pending_browser_nav,
+                owner_tab_id: owner_tab,
+                stack_name,
+            })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = slot_id;
+            let logical = window
+                .inner_size()
+                .to_logical::<f64>(window.scale_factor());
+            let width = logical.width.max(1.0);
+            let height = logical.height.max(TOOLBAR_HEIGHT + 1.0);
+            let content_bounds = wry::Rect {
+                position: wry::dpi::LogicalPosition::new(0.0, TOOLBAR_HEIGHT).into(),
+                size: wry::dpi::LogicalSize::new(width, (height - TOOLBAR_HEIGHT).max(1.0)).into(),
+            };
+            let webview = content_builder
+                .with_bounds(content_bounds)
+                .with_visible(visible)
+                .build_as_child(window)?;
+            Ok(ContentSlot {
+                webview,
+                active_url,
+                pending_browser_nav,
+                owner_tab_id: owner_tab,
+            })
+        }
+    }
+
+    fn spawn_content_slot(
+        &mut self,
+        initial_url: &str,
+        owner_tab_id: Option<usize>,
+        visible: bool,
+    ) -> Result<ContentSlot, Box<dyn std::error::Error>> {
+        let slot_id = self.next_slot_id;
+        self.next_slot_id += 1;
+        Self::build_content_slot_raw(
+            &self.window,
+            #[cfg(target_os = "linux")]
+            &self.content_stack,
+            &mut self.web_context,
+            &self.proxy,
+            &self.shield,
+            &self.storage,
+            &self.shared_lang,
+            &self.secret_token,
+            &self.shortcut_token,
+            &self.shortcuts_script,
+            self.config.incognito,
+            initial_url,
+            owner_tab_id,
+            slot_id,
+            visible,
+        )
     }
 
     pub fn update_webview_bounds(&self) {
@@ -259,7 +683,10 @@ impl BrowserWindow {
                 size: wry::dpi::LogicalSize::new(width, (height - TOOLBAR_HEIGHT).max(1.0)).into(),
             };
             let _ = self.toolbar_webview.set_bounds(toolbar_bounds);
-            let _ = self.content_webview.set_bounds(content_bounds);
+            let _ = self.shared_content.webview.set_bounds(content_bounds);
+            for slot in self.dedicated_webviews.values() {
+                let _ = slot.webview.set_bounds(content_bounds);
+            }
         }
     }
     pub fn new(
@@ -278,12 +705,9 @@ impl BrowserWindow {
             .build(event_loop)?;
 
         let initial_url = initial_target_url.unwrap_or_else(|| config.homepage.clone());
-        let initial_webview_url = Self::to_webview_url(&initial_url);
         info!("Launching Golek Browser webview with initial homepage: {}", initial_url);
         let current_language = crate::i18n::Language::from_code(&config.language);
         let shared_lang = Arc::new(Mutex::new(current_language));
-        let current_active_url = Arc::new(Mutex::new(String::new()));
-        let pending_browser_nav = Arc::new(Mutex::new(Some(initial_webview_url.clone())));
 
         #[cfg(target_os = "windows")]
         {
@@ -347,6 +771,8 @@ impl BrowserWindow {
                             let _ = proxy_menu.send_event(BrowserEvent::DuplicateTab(tab_id));
                         } else if let Some(tab_id) = id.strip_prefix("tab_pin:").and_then(|s| s.parse::<usize>().ok()) {
                             let _ = proxy_menu.send_event(BrowserEvent::PinTab(tab_id));
+                        } else if let Some(tab_id) = id.strip_prefix("tab_keep_alive:").and_then(|s| s.parse::<usize>().ok()) {
+                            let _ = proxy_menu.send_event(BrowserEvent::ToggleKeepAlive(tab_id));
                         } else if let Some(tab_id) = id.strip_prefix("tab_close:").and_then(|s| s.parse::<usize>().ok()) {
                             let _ = proxy_menu.send_event(BrowserEvent::CloseTab(tab_id));
                         } else if let Some(tab_id) = id.strip_prefix("tab_close_others:").and_then(|s| s.parse::<usize>().ok()) {
@@ -524,181 +950,13 @@ impl BrowserWindow {
                 }
             });
 
-        // --- Content Webview Builder ---
-        let proxy_load = proxy.clone();
-        let active_url_load = current_active_url.clone();
-        let on_page_load = move |event: PageLoadEvent, url: String| {
-            match event {
-                PageLoadEvent::Started => {
-                    let mut active = active_url_load.lock().unwrap_or_else(|e| e.into_inner());
-                    // Revoke internal status immediately if navigating away from golek://
-                    if Self::is_internal_url(&active) && !Self::is_internal_url(&url) {
-                        active.clear();
-                    }
-                }
-                PageLoadEvent::Finished => {
-                    let normalized = Self::normalize_internal_url(&url);
-                    *active_url_load.lock().unwrap_or_else(|e| e.into_inner()) = normalized.clone();
-                    let _ = proxy_load.send_event(BrowserEvent::PageLoaded(normalized));
-                }
-            }
-        };
-
-        let proxy_title = proxy.clone();
-        let on_title = move |title: String| {
-            let _ = proxy_title.send_event(BrowserEvent::TitleChanged(title));
-        };
-
+        // --- Content Webview Tokens & Initialization Script ---
         let secret_token = Self::generate_random_hex_token()
             .map_err(|e| format!("Failed to generate cryptographic session token: {}", e))?;
         let shortcut_token = Self::generate_random_hex_token()
             .map_err(|e| format!("Failed to generate cryptographic shortcut token: {}", e))?;
         let secret_token = Arc::new(secret_token);
         let shortcut_token = Arc::new(shortcut_token);
-        let token_nav = secret_token.clone();
-        let shortcut_nav = shortcut_token.clone();
-
-        let shield_for_nav = shield.clone();
-        let proxy_nav = proxy.clone();
-        let active_url_nav = current_active_url.clone();
-        let pending_nav = pending_browser_nav.clone();
-        let on_navigate = move |url: String| -> bool {
-            let trimmed = url.trim();
-            let trimmed_lower = trimmed.to_ascii_lowercase();
-            let current_url = active_url_nav.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let is_internal = Self::is_internal_url(&current_url);
-
-            if trimmed_lower.starts_with("golek-action://") {
-                if !is_internal {
-                    warn!("Security: blocked unauthorized golek-action:// navigation from external page: {}", current_url);
-                    return false;
-                }
-                let action_raw = &trimmed["golek-action://".len()..];
-                if let Ok(decoded) = percent_encoding::percent_decode_str(action_raw).decode_utf8() {
-                    Self::dispatch_content_ipc_str_with_shortcut(
-                        &decoded,
-                        &proxy_nav,
-                        is_internal,
-                        &token_nav,
-                        &shortcut_nav,
-                    );
-                }
-                return false;
-            }
-
-            let is_browser_initiated = {
-                let mut pending = pending_nav.lock().unwrap_or_else(|e| e.into_inner());
-                let matched = pending.as_deref().is_some_and(|p| {
-                    p == trimmed || p.trim_end_matches('/') == trimmed.trim_end_matches('/')
-                });
-                if matched {
-                    *pending = None;
-                }
-                matched
-            };
-
-            if is_browser_initiated {
-                if !(trimmed_lower.starts_with("http://")
-                    || trimmed_lower.starts_with("https://")
-                    || trimmed_lower.starts_with("golek://")
-                    || trimmed_lower.starts_with("file://"))
-                {
-                    warn!("Security: blocked unsafe browser-initiated scheme navigation to {}", url);
-                    return false;
-                }
-            } else if is_internal {
-                if !(trimmed_lower.starts_with("http://")
-                    || trimmed_lower.starts_with("https://")
-                    || trimmed_lower.starts_with("golek://"))
-                {
-                    warn!("Security: blocked disallowed scheme navigation from internal page: {}", url);
-                    return false;
-                }
-            } else if !Self::is_allowed_external_url(trimmed) {
-                warn!("Security: blocked unauthorized navigation to {} from external page {}", url, current_url);
-                return false;
-            }
-
-            if Self::is_internal_url(trimmed) || trimmed_lower.starts_with("file://") {
-                return true;
-            }
-
-            let source_url = if current_url.is_empty() { trimmed } else { &current_url };
-            let mut s = shield_for_nav.lock().unwrap_or_else(|e| e.into_inner());
-            if s.should_block(trimmed, source_url, "document") {
-                warn!("Golek Shield blocked navigation to: {}", url);
-                false
-            } else {
-                true
-            }
-        };
-
-        let proxy_dl_start = proxy.clone();
-        let shield_for_dl = shield.clone();
-        let active_url_dl = current_active_url.clone();
-        let on_dl_start = move |url: String, path: &mut PathBuf| -> bool {
-            // Note: A synchronous GTK modal dialog inside WebKitGTK's download_started callback
-            // risks main-loop re-entrancy and deadlocks, so confirmation is deferred; instead we
-            // enforce strict URL scheme/shield checks, filename sanitization, and an executable deny-list.
-            let url_lower = url.trim().to_ascii_lowercase();
-            if !(url_lower.starts_with("http://")
-                || url_lower.starts_with("https://")
-                || url_lower.starts_with("blob:"))
-            {
-                warn!("Security: blocked download from disallowed URL scheme: {}", url);
-                return false;
-            }
-
-            let source_url = active_url_dl.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let source_ref = if source_url.is_empty() { url.as_str() } else { source_url.as_str() };
-            {
-                let mut s = shield_for_dl.lock().unwrap_or_else(|e| e.into_inner());
-                if s.should_block(&url, source_ref, "other") {
-                    warn!("Golek Shield blocked download from: {}", url);
-                    return false;
-                }
-            }
-
-            let raw_filename = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("downloaded_file");
-            let filename = Self::sanitize_download_filename(raw_filename);
-
-            if Self::is_dangerous_download(&filename, &url) {
-                warn!("Security: blocked dangerous executable/script download '{}' from {}", filename, url);
-                return false;
-            }
-
-            let download_dir = dirs::download_dir().unwrap_or_else(|| {
-                dirs::home_dir().map(|h| h.join("Downloads")).unwrap_or_else(std::env::temp_dir)
-            });
-            let _ = std::fs::create_dir_all(&download_dir);
-
-            let mut target_path = download_dir.join(&filename);
-            if target_path.exists() || target_path.symlink_metadata().is_ok() {
-                let p = Path::new(&filename);
-                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
-                let ext = p.extension().and_then(|e| e.to_str()).map(|e| format!(".{}", e)).unwrap_or_default();
-                let mut counter = 1;
-                while target_path.exists() || target_path.symlink_metadata().is_ok() {
-                    target_path = download_dir.join(format!("{} ({}){}", stem, counter, ext));
-                    counter += 1;
-                }
-            }
-            *path = target_path.clone();
-            let _ = proxy_dl_start.send_event(BrowserEvent::DownloadStarted(url, path.clone()));
-            true
-        };
-
-        let proxy_dl_comp = proxy.clone();
-        let on_dl_comp = move |url: String, path: Option<PathBuf>, success: bool| {
-            let _ = proxy_dl_comp.send_event(BrowserEvent::DownloadCompleted(url, path, success));
-        };
-
-        let blocked_counter = shield.lock().unwrap_or_else(|e| e.into_inner()).blocked_counter();
-        let storage_for_protocol = storage.clone();
-        let proxy_content_ipc = proxy.clone();
 
         let shortcuts_script = r#"
             (function() {
@@ -837,74 +1095,9 @@ impl BrowserWindow {
             wry::WebContext::new(Some(session_dir))
         };
 
-        let shared_lang_for_proto = shared_lang.clone();
-        let token_ipc = secret_token.clone();
-        let shortcut_ipc = shortcut_token.clone();
-        let token_proto = secret_token.clone();
-        let content_builder = WebViewBuilder::new_with_web_context(&mut web_context)
-            .with_user_agent(Self::default_user_agent())
-            .with_url(&initial_webview_url)
-            .with_devtools(!config.incognito)
-            .with_initialization_script(&shortcuts_script)
-            .with_ipc_handler(move |req: wry::http::Request<String>| {
-                let req_uri = req.uri().to_string();
-                // A request is internal ONLY if the WebView request origin URI confirms it is golek:// or golek.localhost
-                let is_internal = Self::is_internal_url(&req_uri);
-                Self::dispatch_content_ipc_str_with_shortcut(
-                    req.body(),
-                    &proxy_content_ipc,
-                    is_internal,
-                    &token_ipc,
-                    &shortcut_ipc,
-                );
-            })
-            .with_on_page_load_handler(on_page_load)
-            .with_document_title_changed_handler(on_title)
-            .with_navigation_handler(on_navigate)
-            .with_download_started_handler(on_dl_start)
-            .with_download_completed_handler(on_dl_comp)
-            .with_custom_protocol("golek".into(), move |_id, req| {
-                use std::sync::atomic::Ordering;
-                let uri = req.uri().to_string();
-                let current_lang = *shared_lang_for_proto.lock().unwrap_or_else(|e| e.into_inner());
-                let page = Self::extract_internal_page(&uri);
-                let csp_nonce = match Self::generate_random_hex_token() {
-                    Ok(n) => n,
-                    Err(e) => {
-                        warn!("Failed to generate CSP nonce: {}", e);
-                        return http::Response::builder()
-                            .status(500)
-                            .body(Vec::new())
-                            .unwrap_or_else(|_| http::Response::new(Vec::new()))
-                            .map(Into::into);
-                    }
-                };
-                let body = match page {
-                    "history" => InternalPages::render_history_with_nonce(&storage_for_protocol, current_lang, &token_proto, &csp_nonce),
-                    "bookmarks" => InternalPages::render_bookmarks_with_nonce(&storage_for_protocol, current_lang, &token_proto, &csp_nonce),
-                    "downloads" => InternalPages::render_downloads_with_nonce(&storage_for_protocol, current_lang, &token_proto, &csp_nonce),
-                    "settings" => InternalPages::render_settings_with_nonce(current_lang, &token_proto, &csp_nonce),
-                    _ => InternalPages::render_newtab_with_nonce(blocked_counter.load(Ordering::Relaxed), current_lang, &token_proto, &csp_nonce),
-                };
-                let csp_header = format!(
-                    "default-src 'none'; script-src 'nonce-{}'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action https://www.google.com;",
-                    csp_nonce
-                );
-
-                http::Response::builder()
-                    .header("content-type", "text/html; charset=utf-8")
-                    .header("Content-Security-Policy", csp_header)
-                    .header("X-Frame-Options", "DENY")
-                    .header("X-Content-Type-Options", "nosniff")
-                    .status(200)
-                    .body(body.as_bytes().to_vec())
-                    .unwrap_or_else(|_| http::Response::new(Vec::new()))
-                    .map(Into::into)
-            });
-
         // --- GTK Dual-Layer Packing on Linux ---
         #[cfg(target_os = "linux")]
-        let (toolbar_webview, content_webview) = {
+        let (toolbar_webview, content_stack) = {
             let vbox = window
                 .default_vbox()
                 .ok_or_else(|| "Failed to obtain GTK default vbox from Tao window".to_string())?;
@@ -912,44 +1105,54 @@ impl BrowserWindow {
             let toolbar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
             toolbar_box.set_size_request(-1, 82);
 
-            let content_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let content_stack = gtk::Stack::new();
+            content_stack.set_transition_type(gtk::StackTransitionType::None);
 
             vbox.pack_start(&toolbar_box, false, false, 0);
-            vbox.pack_start(&content_box, true, true, 0);
+            vbox.pack_start(&content_stack, true, true, 0);
 
             toolbar_box.show_all();
-            content_box.show_all();
+            content_stack.show_all();
 
             let tb = toolbar_builder.build_gtk(&toolbar_box)?;
-            let cb = content_builder.build_gtk(&content_box)?;
-            (tb, cb)
+            (tb, content_stack)
         };
 
         #[cfg(not(target_os = "linux"))]
-        let (toolbar_webview, content_webview) = {
+        let toolbar_webview = {
             let logical = window
                 .inner_size()
                 .to_logical::<f64>(window.scale_factor());
             let width = logical.width.max(1.0);
-            let height = logical.height.max(TOOLBAR_HEIGHT + 1.0);
 
             let toolbar_bounds = wry::Rect {
                 position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(),
                 size: wry::dpi::LogicalSize::new(width, TOOLBAR_HEIGHT).into(),
             };
-            let content_bounds = wry::Rect {
-                position: wry::dpi::LogicalPosition::new(0.0, TOOLBAR_HEIGHT).into(),
-                size: wry::dpi::LogicalSize::new(width, (height - TOOLBAR_HEIGHT).max(1.0)).into(),
-            };
 
-            let tb = toolbar_builder
+            toolbar_builder
                 .with_bounds(toolbar_bounds)
-                .build_as_child(&window)?;
-            let cb = content_builder
-                .with_bounds(content_bounds)
-                .build_as_child(&window)?;
-            (tb, cb)
+                .build_as_child(&window)?
         };
+
+        let shared_content = Self::build_content_slot_raw(
+            &window,
+            #[cfg(target_os = "linux")]
+            &content_stack,
+            &mut web_context,
+            &proxy,
+            &shield,
+            &storage,
+            &shared_lang,
+            &secret_token,
+            &shortcut_token,
+            &shortcuts_script,
+            config.incognito,
+            &initial_url,
+            None,
+            0,
+            true,
+        )?;
 
         let tab_manager = TabManager::new(&initial_url);
 
@@ -957,7 +1160,11 @@ impl BrowserWindow {
             window,
             proxy,
             toolbar_webview,
-            content_webview,
+            shared_content,
+            dedicated_webviews: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            content_stack,
+            next_slot_id: 1,
             tab_manager,
             shield,
             storage,
@@ -969,9 +1176,10 @@ impl BrowserWindow {
             is_fullscreen: false,
             current_language,
             shared_lang,
-            current_active_url,
-            pending_browser_nav,
-            _web_context: web_context,
+            secret_token,
+            shortcut_token,
+            shortcuts_script,
+            web_context,
         };
 
         instance.sync_toolbar_state();
@@ -1253,52 +1461,153 @@ impl BrowserWindow {
             }
             BrowserEvent::PageLoaded(url) => {
                 info!("Page loaded: {}", url);
-                *self.current_active_url.lock().unwrap_or_else(|e| e.into_inner()) = url.clone();
-                if let Some(tab) = self.tab_manager.active_tab_mut() {
-                    tab.url = url.clone();
-                    tab.can_go_back = self.content_webview.can_go_back().unwrap_or(false);
-                    tab.can_go_forward = self.content_webview.can_go_forward().unwrap_or(false);
-                    // Record in history once when page load finishes
-                    if let Err(e) = self.storage.record_history(&url, &tab.title) {
-                        warn!("Failed to record history for {}: {}", url, e);
+                let active_id = self.tab_manager.active_id();
+                if !self.dedicated_webviews.contains_key(&active_id) {
+                    let can_back = self.shared_content.webview.can_go_back().unwrap_or(false);
+                    let can_fwd = self.shared_content.webview.can_go_forward().unwrap_or(false);
+                    if let Some(tab) = self.tab_manager.active_tab_mut() {
+                        tab.url = url.clone();
+                        tab.can_go_back = can_back;
+                        tab.can_go_forward = can_fwd;
+                        if let Err(e) = self.storage.record_history(&url, &tab.title) {
+                            warn!("Failed to record history for {}: {}", url, e);
+                        }
                     }
                 }
 
-                // Inject cosmetic ad blocking CSS if available
                 let cosmetic_script = {
                     let s = self.shield.lock().unwrap_or_else(|e| e.into_inner());
                     s.generate_cosmetic_script(&url)
                 };
                 if let Some(script) = cosmetic_script {
-                    let _ = self.content_webview.evaluate_script(&script);
+                    let _ = self.shared_content.webview.evaluate_script(&script);
+                }
+
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::TabPageLoaded(tab_id, url) => {
+                info!("Background/dedicated tab {} page loaded: {}", tab_id, url);
+                let (can_back, can_fwd) = {
+                    let slot = self.slot_for_tab(tab_id);
+                    (
+                        slot.webview.can_go_back().unwrap_or(false),
+                        slot.webview.can_go_forward().unwrap_or(false),
+                    )
+                };
+                if let Some(tab) = self.tab_manager.tab_by_id_mut(tab_id) {
+                    tab.url = url.clone();
+                    tab.can_go_back = can_back;
+                    tab.can_go_forward = can_fwd;
+                    if let Err(e) = self.storage.record_history(&url, &tab.title) {
+                        warn!("Failed to record history for {}: {}", url, e);
+                    }
+                }
+
+                let cosmetic_script = {
+                    let s = self.shield.lock().unwrap_or_else(|e| e.into_inner());
+                    s.generate_cosmetic_script(&url)
+                };
+                if let Some(script) = cosmetic_script {
+                    let _ = self.slot_for_tab(tab_id).webview.evaluate_script(&script);
                 }
 
                 self.sync_toolbar_state();
             }
             BrowserEvent::TitleChanged(title) => {
-                if let Some(tab) = self.tab_manager.active_tab_mut() {
+                let active_id = self.tab_manager.active_id();
+                if !self.dedicated_webviews.contains_key(&active_id) {
+                    if let Some(tab) = self.tab_manager.active_tab_mut() {
+                        tab.title = title.clone();
+                        let url = tab.url.clone();
+                        if let Err(e) = self.storage.update_history_title(&url, &title) {
+                            warn!("Failed to update history title for {}: {}", url, e);
+                        }
+                    }
+                    let _ = self.window.set_title(&format!("{} - Golek", title));
+                    self.sync_toolbar_state();
+                }
+            }
+            BrowserEvent::TabTitleChanged(tab_id, title) => {
+                if let Some(tab) = self.tab_manager.tab_by_id_mut(tab_id) {
                     tab.title = title.clone();
                     let url = tab.url.clone();
                     if let Err(e) = self.storage.update_history_title(&url, &title) {
                         warn!("Failed to update history title for {}: {}", url, e);
                     }
                 }
-                let _ = self.window.set_title(&format!("{} - Golek", title));
+                if tab_id == self.tab_manager.active_id() {
+                    let _ = self.window.set_title(&format!("{} - Golek", title));
+                }
+                self.sync_toolbar_state();
+            }
+            BrowserEvent::ToggleKeepAlive(tab_id) => {
+                let Some(now_keep_alive) = self.tab_manager.toggle_keep_alive(tab_id) else {
+                    return;
+                };
+                if now_keep_alive {
+                    if !self.dedicated_webviews.contains_key(&tab_id) {
+                        if tab_id == self.tab_manager.active_id() {
+                            // Promote the active shared WebView seamlessly without reloading the playing media
+                            match self.spawn_content_slot("golek://newtab", None, false) {
+                                Ok(fresh_shared) => {
+                                    let old_shared = std::mem::replace(&mut self.shared_content, fresh_shared);
+                                    *old_shared.owner_tab_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(tab_id);
+                                    self.dedicated_webviews.insert(tab_id, old_shared);
+                                    self.show_active_webview();
+                                    info!("Promoted active tab {} to dedicated background WebView (zero reload).", tab_id);
+                                }
+                                Err(e) => {
+                                    warn!("Failed to create fresh shared WebView when promoting tab {}: {}", tab_id, e);
+                                    let _ = self.tab_manager.toggle_keep_alive(tab_id);
+                                }
+                            }
+                        } else if let Some(tab_url) = self.tab_manager.tab_by_id(tab_id).map(|t| t.url.clone()) {
+                            match self.spawn_content_slot(&tab_url, Some(tab_id), false) {
+                                Ok(slot) => {
+                                    self.dedicated_webviews.insert(tab_id, slot);
+                                    info!("Created dedicated background WebView for inactive tab {}.", tab_id);
+                                }
+                                Err(e) => {
+                                    warn!("Failed to create dedicated WebView for tab {}: {}", tab_id, e);
+                                    let _ = self.tab_manager.toggle_keep_alive(tab_id);
+                                }
+                            }
+                        }
+                    }
+                } else if tab_id == self.tab_manager.active_id() {
+                    if let Some(slot) = self.dedicated_webviews.remove(&tab_id) {
+                        // Demote active dedicated WebView back to shared seamlessly without reloading
+                        *slot.owner_tab_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        let old_shared = std::mem::replace(&mut self.shared_content, slot);
+                        #[cfg(target_os = "linux")]
+                        {
+                            if let Some(child) = self.content_stack.child_by_name(&old_shared.stack_name) {
+                                self.content_stack.remove(&child);
+                            }
+                        }
+                        drop(old_shared);
+                        self.show_active_webview();
+                        info!("Demoted active tab {} back to shared WebView.", tab_id);
+                    }
+                } else {
+                    self.drop_dedicated_slot(tab_id);
+                    info!("Released dedicated background WebView for tab {}.", tab_id);
+                }
                 self.sync_toolbar_state();
             }
             BrowserEvent::GoBack => {
-                let _ = self.content_webview.go_back();
+                let _ = self.active_slot().webview.go_back();
             }
             BrowserEvent::GoForward => {
-                let _ = self.content_webview.go_forward();
+                let _ = self.active_slot().webview.go_forward();
             }
             BrowserEvent::Reload => {
-                let _ = self.content_webview.reload();
+                let _ = self.active_slot().webview.reload();
             }
             BrowserEvent::NewTab(url) => {
                 let resolved = Self::resolve_url(&url);
-                let _id = self.tab_manager.new_tab(&resolved);
-                self.load_content_url(&resolved);
+                let new_id = self.tab_manager.new_tab(&resolved);
+                self.activate_tab_view(new_id);
                 self.sync_toolbar_state();
             }
             BrowserEvent::CloseTab(id) => {
@@ -1310,10 +1619,9 @@ impl BrowserWindow {
                 let prev_active_id = self.tab_manager.active_id();
                 let was_active = target_id == prev_active_id;
                 if let Some(new_active_id) = self.tab_manager.close_tab(target_id) {
+                    self.cleanup_removed_dedicated_tabs();
                     if was_active {
-                        if let Some(tab_url) = self.tab_manager.tabs().iter().find(|t| t.id == new_active_id).map(|t| t.url.clone()) {
-                            self.load_content_url(&tab_url);
-                        }
+                        self.activate_tab_view(new_active_id);
                     }
                 }
                 self.sync_toolbar_state();
@@ -1323,8 +1631,9 @@ impl BrowserWindow {
                     return;
                 }
                 if self.tab_manager.switch_tab(id) {
-                    if let Some(tab_url) = self.tab_manager.active_tab().map(|t| t.url.clone()) {
-                        self.load_content_url(&tab_url);
+                    self.activate_tab_view(id);
+                    if let Some(title) = self.tab_manager.active_tab().map(|t| t.title.clone()) {
+                        let _ = self.window.set_title(&format!("{} - Golek", title));
                     }
                 }
                 self.sync_toolbar_state();
@@ -1359,7 +1668,10 @@ impl BrowserWindow {
                 if let Err(e) = self.storage.clear_history() {
                     warn!("Failed to clear history database: {}", e);
                 }
-                let _ = self.content_webview.clear_all_browsing_data();
+                let _ = self.shared_content.webview.clear_all_browsing_data();
+                for slot in self.dedicated_webviews.values() {
+                    let _ = slot.webview.clear_all_browsing_data();
+                }
                 self.tab_manager.clear_closed_tabs();
                 info!("Cleared browsing data, history, and closed tabs cache.");
                 self.sync_toolbar_state();
@@ -1372,17 +1684,17 @@ impl BrowserWindow {
             }
             BrowserEvent::ZoomIn => {
                 self.zoom_level = (self.zoom_level + 0.1).min(3.0);
-                let _ = self.content_webview.zoom(self.zoom_level);
+                let _ = self.active_slot().webview.zoom(self.zoom_level);
                 info!("Zoom level changed to: {:.1}x", self.zoom_level);
             }
             BrowserEvent::ZoomOut => {
                 self.zoom_level = (self.zoom_level - 0.1).max(0.3);
-                let _ = self.content_webview.zoom(self.zoom_level);
+                let _ = self.active_slot().webview.zoom(self.zoom_level);
                 info!("Zoom level changed to: {:.1}x", self.zoom_level);
             }
             BrowserEvent::ZoomReset => {
                 self.zoom_level = 1.0;
-                let _ = self.content_webview.zoom(1.0);
+                let _ = self.active_slot().webview.zoom(1.0);
                 info!("Zoom level reset to 1.0x");
             }
             BrowserEvent::DownloadStarted(url, path) => {
@@ -1672,6 +1984,15 @@ impl BrowserWindow {
                     });
                     menu.append(&item_pin);
 
+                    let is_keep_alive = self.tab_manager.tab_by_id(tab_id).map(|t| t.keep_alive).unwrap_or(false);
+                    let item_keep_alive = gtk::CheckMenuItem::with_label(lang.keep_tab_in_background());
+                    item_keep_alive.set_active(is_keep_alive);
+                    let proxy_c = self.proxy.clone();
+                    item_keep_alive.connect_toggled(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::ToggleKeepAlive(tab_id));
+                    });
+                    menu.append(&item_keep_alive);
+
                     let item_reopen = gtk::MenuItem::with_label(lang.reopen_closed_tab());
                     let proxy_c = self.proxy.clone();
                     item_reopen.connect_activate(move |_| {
@@ -1742,6 +2063,14 @@ impl BrowserWindow {
                     let is_pinned = self.tab_manager.tabs().iter().find(|t| t.id == tab_id).map(|t| t.is_pinned).unwrap_or(false);
                     let pin_label = if is_pinned { lang.unpin_tab() } else { lang.pin_tab() };
                     let _ = menu.append(&MenuItem::with_id(format!("tab_pin:{}", tab_id), pin_label, true, None));
+                    let is_keep_alive = self.tab_manager.tab_by_id(tab_id).map(|t| t.keep_alive).unwrap_or(false);
+                    let _ = menu.append(&CheckMenuItem::with_id(
+                        format!("tab_keep_alive:{}", tab_id),
+                        lang.keep_tab_in_background(),
+                        true,
+                        is_keep_alive,
+                        None,
+                    ));
                     let _ = menu.append(&MenuItem::with_id("reopen_closed_tab", lang.reopen_closed_tab(), true, None));
                     let _ = menu.append(&PredefinedMenuItem::separator());
                     let _ = menu.append(&MenuItem::with_id(format!("tab_close:{}", tab_id), lang.close_tab(), true, None));
@@ -1819,9 +2148,7 @@ impl BrowserWindow {
             }
             BrowserEvent::DuplicateTab(id) => {
                 if let Some(new_id) = self.tab_manager.duplicate_tab(id) {
-                    if let Some(tab_url) = self.tab_manager.tabs().iter().find(|t| t.id == new_id).map(|t| t.url.clone()) {
-                        self.load_content_url(&tab_url);
-                    }
+                    self.activate_tab_view(new_id);
                     self.sync_toolbar_state();
                 }
             }
@@ -1832,10 +2159,9 @@ impl BrowserWindow {
             BrowserEvent::CloseOtherTabs(id) => {
                 let prev_active_id = self.tab_manager.active_id();
                 self.tab_manager.close_other_tabs(id);
+                self.cleanup_removed_dedicated_tabs();
                 if prev_active_id != id {
-                    if let Some(tab_url) = self.tab_manager.active_tab().map(|t| t.url.clone()) {
-                        self.load_content_url(&tab_url);
-                    }
+                    self.activate_tab_view(id);
                 }
                 self.sync_toolbar_state();
             }
@@ -1845,15 +2171,17 @@ impl BrowserWindow {
             }
             BrowserEvent::NextTab => {
                 let new_active_id = self.tab_manager.next_tab();
-                if let Some(tab_url) = self.tab_manager.tabs().iter().find(|t| t.id == new_active_id).map(|t| t.url.clone()) {
-                    self.load_content_url(&tab_url);
+                self.activate_tab_view(new_active_id);
+                if let Some(title) = self.tab_manager.active_tab().map(|t| t.title.clone()) {
+                    let _ = self.window.set_title(&format!("{} - Golek", title));
                 }
                 self.sync_toolbar_state();
             }
             BrowserEvent::PrevTab => {
                 let new_active_id = self.tab_manager.prev_tab();
-                if let Some(tab_url) = self.tab_manager.tabs().iter().find(|t| t.id == new_active_id).map(|t| t.url.clone()) {
-                    self.load_content_url(&tab_url);
+                self.activate_tab_view(new_active_id);
+                if let Some(title) = self.tab_manager.active_tab().map(|t| t.title.clone()) {
+                    let _ = self.window.set_title(&format!("{} - Golek", title));
                 }
                 self.sync_toolbar_state();
             }
@@ -1861,8 +2189,9 @@ impl BrowserWindow {
                 let prev_active_id = self.tab_manager.active_id();
                 if let Some(new_active_id) = self.tab_manager.switch_to_index(index) {
                     if prev_active_id != new_active_id {
-                        if let Some(tab_url) = self.tab_manager.tabs().iter().find(|t| t.id == new_active_id).map(|t| t.url.clone()) {
-                            self.load_content_url(&tab_url);
+                        self.activate_tab_view(new_active_id);
+                        if let Some(title) = self.tab_manager.active_tab().map(|t| t.title.clone()) {
+                            let _ = self.window.set_title(&format!("{} - Golek", title));
                         }
                     }
                     self.sync_toolbar_state();
@@ -1883,9 +2212,10 @@ impl BrowserWindow {
                 let json = serde_json::to_string(&summary).unwrap_or_default();
                 let script = format!("if (window.golekOnImportFinished) {{ window.golekOnImportFinished({}); }}", json);
                 let _ = self.toolbar_webview.evaluate_script(&script);
-                let active_url = self.current_active_url.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                if active_url.to_ascii_lowercase().starts_with("golek://") {
-                    let _ = self.content_webview.evaluate_script(&script);
+                let active_slot = self.active_slot();
+                let active_url = active_slot.active_url.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if Self::is_internal_url(&active_url) {
+                    let _ = active_slot.webview.evaluate_script(&script);
                 }
                 self.sync_toolbar_state();
             }
@@ -1939,19 +2269,16 @@ impl BrowserWindow {
             BrowserEvent::CloseTabsToRight(id) => {
                 let prev_active_id = self.tab_manager.active_id();
                 self.tab_manager.close_tabs_to_right(id);
+                self.cleanup_removed_dedicated_tabs();
                 let new_active_id = self.tab_manager.active_id();
                 if prev_active_id != new_active_id {
-                    if let Some(tab_url) = self.tab_manager.active_tab().map(|t| t.url.clone()) {
-                        self.load_content_url(&tab_url);
-                    }
+                    self.activate_tab_view(new_active_id);
                 }
                 self.sync_toolbar_state();
             }
             BrowserEvent::ReopenClosedTab => {
                 if let Some(new_id) = self.tab_manager.reopen_closed_tab() {
-                    if let Some(tab_url) = self.tab_manager.tabs().iter().find(|t| t.id == new_id).map(|t| t.url.clone()) {
-                        self.load_content_url(&tab_url);
-                    }
+                    self.activate_tab_view(new_id);
                     self.sync_toolbar_state();
                 }
             }

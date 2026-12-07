@@ -114,6 +114,14 @@ impl Language {
         }
     }
 
+    pub fn keep_tab_in_background(&self) -> &'static str {
+        match self {
+            Language::English => "Keep Active in Background",
+            Language::Indonesian => "Tetap Aktif di Latar Belakang",
+            Language::Javanese => "Tetep Urip ing Latar Mburi",
+        }
+    }
+
     pub fn reload(&self) -> &'static str {
         match self {
             Language::English => "Reload",

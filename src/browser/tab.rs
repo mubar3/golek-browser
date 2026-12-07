@@ -9,6 +9,8 @@ pub struct Tab {
     pub can_go_forward: bool,
     pub blocked_count: u64,
     pub is_pinned: bool,
+    #[serde(default)]
+    pub keep_alive: bool,
 }
 
 pub struct TabManager {
@@ -34,6 +36,7 @@ impl TabManager {
             can_go_forward: false,
             blocked_count: 0,
             is_pinned: false,
+            keep_alive: false,
         };
         Self {
             tabs: vec![initial_tab],
@@ -54,6 +57,7 @@ impl TabManager {
             can_go_forward: false,
             blocked_count: 0,
             is_pinned: false,
+            keep_alive: false,
         };
         self.tabs.push(tab);
         self.active_id = id;
@@ -86,6 +90,7 @@ impl TabManager {
             can_go_forward: false,
             blocked_count: 0,
             is_pinned: false,
+            keep_alive: false,
         };
 
         let insert_idx = if original.is_pinned {
@@ -121,6 +126,20 @@ impl TabManager {
         } else {
             false
         }
+    }
+
+    pub fn toggle_keep_alive(&mut self, id: usize) -> Option<bool> {
+        let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
+        tab.keep_alive = !tab.keep_alive;
+        Some(tab.keep_alive)
+    }
+
+    pub fn tab_by_id(&self, id: usize) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn tab_by_id_mut(&mut self, id: usize) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
     }
 
     pub fn close_other_tabs(&mut self, keep_id: usize) {
@@ -224,6 +243,7 @@ impl TabManager {
             self.tabs[0].url = "golek://newtab".to_string();
             self.tabs[0].blocked_count = 0;
             self.tabs[0].is_pinned = false;
+            self.tabs[0].keep_alive = false;
             self.tabs[0].can_go_back = false;
             self.tabs[0].can_go_forward = false;
             self.push_closed_tab(old_url);
@@ -283,6 +303,7 @@ impl TabManager {
                     "url": t.url,
                     "active": t.id == self.active_id,
                     "pinned": t.is_pinned,
+                    "keep_alive": t.keep_alive,
                 })
             })
             .collect()
@@ -439,5 +460,16 @@ mod tests {
         assert!(manager.closed_tabs.len() <= 50);
         manager.clear_closed_tabs();
         assert_eq!(manager.closed_tabs.len(), 0);
+    }
+
+    #[test]
+    fn test_toggle_keep_alive() {
+        let mut manager = TabManager::new("https://youtube.com");
+        assert!(!manager.tabs()[0].keep_alive);
+        assert_eq!(manager.toggle_keep_alive(1), Some(true));
+        assert!(manager.tabs()[0].keep_alive);
+        assert_eq!(manager.toggle_keep_alive(1), Some(false));
+        assert!(!manager.tabs()[0].keep_alive);
+        assert_eq!(manager.toggle_keep_alive(999), None);
     }
 }

@@ -144,6 +144,16 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
     font-size: 12px;
   }
 
+  .tab-bg-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background-color: var(--shield-cyan);
+    box-shadow: 0 0 6px rgba(0, 210, 255, 0.85);
+    margin-inline-start: 6px;
+    flex-shrink: 0;
+  }
+
   .tab-close {
     width: 18px;
     height: 18px;
@@ -525,7 +535,8 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
       profile: 'Google Account & Gmail',
       menu: 'Golek Menu',
       secure: 'Connection is secure',
-      insecure: 'Connection is not secure'
+      insecure: 'Connection is not secure',
+      keepAliveBadge: 'Active in background'
     },
     id: {
       newTab: 'Tab Baru (Ctrl+T)',
@@ -545,7 +556,8 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
       profile: 'Akun Google & Gmail',
       menu: 'Menu Golek',
       secure: 'Koneksi aman dan terenkripsi',
-      insecure: 'Koneksi tidak aman'
+      insecure: 'Koneksi tidak aman',
+      keepAliveBadge: 'Aktif di latar belakang'
     },
     jv: {
       newTab: 'Tab Anyar (Ctrl+T)',
@@ -565,7 +577,8 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
       profile: 'Akun Google & Gmail',
       menu: 'Menu Golek',
       secure: 'Sambungan aman lan dienkripsi',
-      insecure: 'Sambungan ora aman'
+      insecure: 'Sambungan ora aman',
+      keepAliveBadge: 'Urip ing latar mburi'
     }
   };
 
@@ -685,6 +698,12 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
 
       tabEl.appendChild(iconEl);
       tabEl.appendChild(titleEl);
+      if (tab.keep_alive) {
+        const bgDot = document.createElement('span');
+        bgDot.className = 'tab-bg-dot';
+        bgDot.title = t().keepAliveBadge;
+        tabEl.appendChild(bgDot);
+      }
       tabEl.appendChild(closeEl);
 
       tabsContainer.insertBefore(tabEl, newBtn);

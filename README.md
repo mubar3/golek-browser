@@ -265,6 +265,28 @@ Opsi baris perintah (CLI) di Windows:
 
 ---
 
+### C. Cross-Compile Windows (`.exe`) dari WSL / Linux
+
+Jika Anda ingin membangun file `golek.exe` langsung dari **WSL (Ubuntu)** atau **Linux** tanpa memasang Visual Studio di Windows, gunakan `cargo-xwin`:
+
+```bash
+# 1. Pasang clang, lld, llvm, target Windows MSVC, dan cargo-xwin (cukup sekali)
+sudo apt update && sudo apt install -y clang lld llvm
+rustup target add x86_64-pc-windows-msvc
+cargo install --locked cargo-xwin
+
+# 2. Masuk ke direktori proyek dan bangun golek.exe
+cd /mnt/c/project/golek-browser
+cargo xwin build --release --target x86_64-pc-windows-msvc
+```
+
+File `golek.exe` hasil kompilasi akan tersimpan di `target/x86_64-pc-windows-msvc/release/golek.exe` dan dapat langsung dijalankan di Windows melalui PowerShell:
+```powershell
+.\target\x86_64-pc-windows-msvc\release\golek.exe
+```
+
+---
+
 ## ⌨️ Pintasan Papan Ketik (Keyboard Shortcuts)
 
 | Pintasan | Aksi | Keterangan |

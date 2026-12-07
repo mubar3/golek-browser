@@ -1184,6 +1184,17 @@ impl InternalPages {
         let id_active = if lang == Language::Indonesian { " active" } else { "" };
         let jv_active = if lang == Language::Javanese { " active" } else { "" };
 
+        let engine_backend = if cfg!(target_os = "windows") {
+            "WebView2"
+        } else {
+            "WebKitGTK 4.1"
+        };
+        let core_desc = match lang {
+            Language::English => format!("Rust + Wry 0.57 + {} + Native Chrome compatibility.", engine_backend),
+            Language::Indonesian => format!("Rust + Wry 0.57 + {} + kompatibilitas identitas Chrome natif.", engine_backend),
+            Language::Javanese => format!("Rust + Wry 0.57 + {} + kompatibilitas identitas Chrome natif.", engine_backend),
+        };
+
         let (
             doc_title,
             header_title,
@@ -1229,7 +1240,7 @@ impl InternalPages {
             sys_bar_btn,
             arch_sec,
             core_t,
-            core_d,
+            _core_d,
             core_badge,
             toast_win_ctrl,
             toast_tab_close,
@@ -1668,7 +1679,7 @@ impl InternalPages {
     <div class="setting-row">
       <div>
         <div>{core_t}</div>
-        <div class="setting-desc">{core_d}</div>
+        <div class="setting-desc">{core_desc}</div>
       </div>
       <span class="badge">{core_badge}</span>
     </div>

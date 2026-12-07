@@ -150,44 +150,42 @@ golek/
 | Platform | Mesin Backend | Status | Detail |
 | :--- | :--- | :--- | :--- |
 | **Linux (x86_64)** | **WebKitGTK 4.1 + GTK3** | **Didukung Resmi** | Target Tier-1 resmi, CSD penuh, webview dua lapis natif, diuji di Fedora/Ubuntu/Arch. |
-| **Windows (x86_64)** | *WebView2 / Win32* | *Peta Jalan (Dalam Rencana)* | Memerlukan lapisan abstraksi platform untuk window packing; belum dibangun atau diverifikasi. |
-| **macOS (Apple / Intel)**| *WKWebView / Cocoa* | *Peta Jalan (Dalam Rencana)* | Memerlukan integrasi hierarki jendela Cocoa; belum dibangun atau diverifikasi. |
+| **Windows (x86_64)** | **WebView2 + Win32 + Muda** | **Didukung Resmi** | Webview dua lapis natif (`build_as_child`), menu konteks Win32 natif, dan impor profil Chrome/Brave/Edge/Firefox Windows. |
+| **macOS (Apple / Intel)**| *WKWebView / Cocoa* | *Peta Jalan (Dalam Rencana)* | Memerlukan integrasi menu & hierarki jendela Cocoa; belum diverifikasi di CI. |
 
-> **Catatan Transparansi Rekayasa:** Bahasa Rust mendukung lintas platform, namun Golek Browser saat ini terikat pada pustaka C antarmuka Linux (`libgtk-3`, `libwebkit2gtk-4.1`). Paket instalasi resmi atau klaim dukungan untuk Windows dan macOS tidak akan dirilis sebelum backend natif WebView2 dan WKWebView dibangun dan diverifikasi kestabilannya melalui CI khusus.
-
-> **Cakupan Pengujian & Keamanan:** Proyek ini dilengkapi 49 unit test otomatis yang mencakup logika ekstraksi URL, mesin SQLite, algoritma perutean, ukuran filter pemblokiran, dan isolasi IPC. Pengujian ini tidak menjamin secara mutlak ketiadaan celah pada mesin peramban multi-proses; seluruh kode tetap mengikuti prinsip Defense-in-Depth, isolasi Session Nonces, dan Content Security Policy ketat (`frame-ancestors 'none'`).
+> **Cakupan Pengujian & Keamanan:** Proyek ini dilengkapi unit test otomatis yang mencakup logika ekstraksi URL, normalisasi protokol internal lintas platform (`golek://` & `golek.localhost`), mesin SQLite, algoritma perutean, ukuran filter pemblokiran, dan isolasi IPC. Seluruh kode mengikuti prinsip Defense-in-Depth, isolasi Session Nonces, dan Content Security Policy ketat (`frame-ancestors 'none'`).
 
 ---
 
-## 🛠️ Pembangunan & Instalasi (Building & Installation)
+## 🛠️ Pembangunan & Menjalankan (Building & Running)
 
-### 1. Prasyarat Sistem
+### A. Linux
 
-#### Fedora / RHEL / CentOS:
+#### 1. Prasyarat Sistem (Linux)
+
+**Fedora / RHEL / CentOS:**
 ```bash
 sudo dnf install -y rust cargo gtk3-devel webkit2gtk4.1-devel
 ```
 
-#### Ubuntu / Debian / Linux Mint:
+**Ubuntu / Debian / Linux Mint:**
 ```bash
 sudo apt update && sudo apt install -y build-essential curl pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev
 ```
 
-#### Arch Linux / Manjaro:
+**Arch Linux / Manjaro:**
 ```bash
 sudo pacman -S --needed base-devel rust webkit2gtk-4.1
 ```
 
----
-
-### 2. Membangun dari Sumber (Building from Source)
+#### 2. Kompilasi & Menjalankan di Linux
 
 ```bash
 # 1. Kloning repositori
 git clone https://github.com/mubar3/golek.git
 cd golek
 
-# 2. Jalankan rangkaian uji otomatis (49 unit test)
+# 2. Jalankan rangkaian uji otomatis
 cargo test --locked
 
 # 3. Bangun biner rilis yang teroptimasi
@@ -197,9 +195,19 @@ cargo build --release --locked
 ./target/release/golek
 ```
 
----
+Atau jalankan langsung dalam mode pengembangan (debug):
+```bash
+cargo run
+```
 
-### 3. Integrasi Menu Aplikasi Desktop Linux
+Opsi baris perintah (CLI):
+```bash
+./target/release/golek https://google.com      # Buka URL tertentu saat startup
+./target/release/golek --incognito             # Jalankan dalam mode penyamaran (incognito)
+./target/release/golek --disable-shields       # Jalankan tanpa pemblokir iklan bawaan
+```
+
+#### 3. Integrasi Menu Aplikasi Desktop Linux
 
 Untuk memasang Golek Browser ke dalam menu aplikasi desktop Linux Anda:
 ```bash
@@ -207,6 +215,52 @@ sudo cp target/release/golek /usr/local/bin/
 sudo cp assets/golek.svg /usr/share/icons/hicolor/scalable/apps/golek.svg
 sudo cp assets/golek.desktop /usr/share/applications/
 sudo update-desktop-database
+```
+
+---
+
+### B. Windows (Windows 10 / 11 x86_64)
+
+#### 1. Prasyarat Sistem (Windows)
+
+1. **Microsoft Edge WebView2 Runtime** — sudah terpasang secara bawaan di Windows 11 dan sebagian besar Windows 10 (jika belum, unduh dari [Microsoft Edge WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)).
+2. **Visual Studio Build Tools (C++ Desktop Development)** — diperlukan oleh Rust MSVC toolchain:
+   ```powershell
+   winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+   ```
+3. **Rust Toolchain (`rustup`)**:
+   ```powershell
+   winget install Rustlang.Rustup
+   ```
+   *(Setelah instalasi, buka ulang terminal PowerShell agar `cargo` dan `rustc` dikenali.)*
+
+#### 2. Kompilasi & Menjalankan di Windows (PowerShell)
+
+```powershell
+# 1. Kloning repositori
+git clone https://github.com/mubar3/golek.git
+cd golek
+
+# 2. Jalankan rangkaian uji otomatis
+cargo test --locked
+
+# 3. Bangun biner rilis Windows (golek.exe)
+cargo build --release --locked
+
+# 4. Jalankan Golek Browser
+.\target\release\golek.exe
+```
+
+Atau jalankan langsung dalam mode pengembangan (debug):
+```powershell
+cargo run
+```
+
+Opsi baris perintah (CLI) di Windows:
+```powershell
+.\target\release\golek.exe https://google.com    # Buka URL tertentu saat startup
+.\target\release\golek.exe --incognito           # Jalankan dalam mode penyamaran (incognito)
+.\target\release\golek.exe --disable-shields     # Jalankan tanpa pemblokir iklan bawaan
 ```
 
 ---

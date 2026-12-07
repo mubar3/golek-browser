@@ -32,31 +32,63 @@ pub struct BrowserImporter;
 impl BrowserImporter {
     pub fn detect_installed_browsers() -> Vec<DetectedBrowser> {
         let mut results = Vec::new();
-        let home = match dirs::home_dir() {
-            Some(h) => h,
-            None => return results,
-        };
 
-        // 1. Google Chrome
-        let chrome_default = home.join(".config/google-chrome/Default");
-        Self::check_chromium_browser(&mut results, "google-chrome", "Google Chrome", &chrome_default);
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(local_app_data) = dirs::data_local_dir() {
+                let chrome_default = local_app_data.join(r"Google\Chrome\User Data\Default");
+                Self::check_chromium_browser(&mut results, "google-chrome", "Google Chrome", &chrome_default);
 
-        // 2. Brave Browser
-        let brave_default = home.join(".config/BraveSoftware/Brave-Browser/Default");
-        Self::check_chromium_browser(&mut results, "brave", "Brave Browser", &brave_default);
+                let brave_default = local_app_data.join(r"BraveSoftware\Brave-Browser\User Data\Default");
+                Self::check_chromium_browser(&mut results, "brave", "Brave Browser", &brave_default);
 
-        // 3. Chromium
-        let chromium_default = home.join(".config/chromium/Default");
-        Self::check_chromium_browser(&mut results, "chromium", "Chromium", &chromium_default);
+                let chromium_default = local_app_data.join(r"Chromium\User Data\Default");
+                Self::check_chromium_browser(&mut results, "chromium", "Chromium", &chromium_default);
 
-        // 4. Microsoft Edge
-        let edge_default = home.join(".config/microsoft-edge/Default");
-        Self::check_chromium_browser(&mut results, "microsoft-edge", "Microsoft Edge", &edge_default);
+                let edge_default = local_app_data.join(r"Microsoft\Edge\User Data\Default");
+                Self::check_chromium_browser(&mut results, "microsoft-edge", "Microsoft Edge", &edge_default);
+            }
 
-        // 4. Mozilla Firefox
-        let firefox_dir = home.join(".mozilla/firefox");
+            if let Some(roaming_app_data) = dirs::data_dir() {
+                let firefox_dir = roaming_app_data.join(r"Mozilla\Firefox\Profiles");
+                Self::check_firefox_dir(&mut results, &firefox_dir);
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let home = match dirs::home_dir() {
+                Some(h) => h,
+                None => return results,
+            };
+
+            // 1. Google Chrome
+            let chrome_default = home.join(".config/google-chrome/Default");
+            Self::check_chromium_browser(&mut results, "google-chrome", "Google Chrome", &chrome_default);
+
+            // 2. Brave Browser
+            let brave_default = home.join(".config/BraveSoftware/Brave-Browser/Default");
+            Self::check_chromium_browser(&mut results, "brave", "Brave Browser", &brave_default);
+
+            // 3. Chromium
+            let chromium_default = home.join(".config/chromium/Default");
+            Self::check_chromium_browser(&mut results, "chromium", "Chromium", &chromium_default);
+
+            // 4. Microsoft Edge
+            let edge_default = home.join(".config/microsoft-edge/Default");
+            Self::check_chromium_browser(&mut results, "microsoft-edge", "Microsoft Edge", &edge_default);
+
+            // 5. Mozilla Firefox
+            let firefox_dir = home.join(".mozilla/firefox");
+            Self::check_firefox_dir(&mut results, &firefox_dir);
+        }
+
+        results
+    }
+
+    fn check_firefox_dir(results: &mut Vec<DetectedBrowser>, firefox_dir: &Path) {
         if firefox_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&firefox_dir) {
+            if let Ok(entries) = fs::read_dir(firefox_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.is_dir() {
@@ -76,8 +108,6 @@ impl BrowserImporter {
                 }
             }
         }
-
-        results
     }
 
     fn check_chromium_browser(

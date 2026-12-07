@@ -18,6 +18,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "-v" || a == "--version") {
         println!("Golek Browser v0.1.0");
+        #[cfg(target_os = "windows")]
+        println!("Engine: Rust 1.85+, Wry (WebView2 / Win32), Brave Adblock 0.13");
+        #[cfg(not(target_os = "windows"))]
         println!("Engine: Rust 1.85+, Wry (WebKitGTK 4.1), Brave Adblock 0.13");
         return Ok(());
     }
@@ -127,10 +130,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent {
-                event: WindowEvent::Resized(_),
+                event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. },
                 window_id: id,
                 ..
             } if id == window_id => {
+                browser_window.update_webview_bounds();
                 browser_window.sync_toolbar_state();
             }
             _ => (),

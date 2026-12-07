@@ -24,7 +24,14 @@ use tao::platform::unix::WindowExtUnix;
 #[cfg(target_os = "linux")]
 use wry::WebViewBuilderExtUnix;
 
+#[cfg(target_os = "windows")]
+use muda::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+#[cfg(target_os = "windows")]
+use tao::platform::windows::WindowExtWindows;
+
 use std::path::{Path, PathBuf};
+
+pub const TOOLBAR_HEIGHT: f64 = 82.0;
 
 pub struct BrowserWindow {
     pub window: Window,
@@ -48,6 +55,86 @@ pub struct BrowserWindow {
 }
 
 impl BrowserWindow {
+    pub fn is_internal_url(raw: &str) -> bool {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.starts_with("golek://") {
+            return true;
+        }
+        for prefix in ["http://golek.localhost", "https://golek.localhost"] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                if rest.is_empty()
+                    || rest.starts_with('/')
+                    || rest.starts_with('?')
+                    || rest.starts_with('#')
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn extract_internal_page(uri: &str) -> &str {
+        let trimmed = uri.trim();
+        let after_host = if let Some(rest) = trimmed
+            .strip_prefix("http://golek.localhost")
+            .or_else(|| trimmed.strip_prefix("https://golek.localhost"))
+            .or_else(|| trimmed.strip_prefix("golek://localhost"))
+            .or_else(|| trimmed.strip_prefix("golek://"))
+        {
+            rest.trim_start_matches('/')
+        } else {
+            ""
+        };
+        let page = after_host.split(['/', '?', '#']).next().unwrap_or("");
+        if page.is_empty() {
+            "newtab"
+        } else {
+            page
+        }
+    }
+
+    pub fn normalize_internal_url(url: &str) -> String {
+        let trimmed = url.trim();
+        if Self::is_internal_url(trimmed) && !trimmed.to_ascii_lowercase().starts_with("golek://") {
+            let page = Self::extract_internal_page(trimmed);
+            format!("golek://{}", page)
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn to_webview_url(url: &str) -> String {
+        #[cfg(target_os = "windows")]
+        {
+            let trimmed = url.trim();
+            if trimmed.to_ascii_lowercase().starts_with("golek://") {
+                let page = Self::extract_internal_page(trimmed);
+                return format!("http://golek.localhost/{}", page);
+            }
+            trimmed.to_string()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            url.trim().to_string()
+        }
+    }
+
+    pub fn default_user_agent() -> &'static str {
+        #[cfg(target_os = "windows")]
+        {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+        #[cfg(target_os = "macos")]
+        {
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+    }
+
     pub fn generate_random_hex_token() -> Result<String, getrandom::Error> {
         let mut buf = [0u8; 16];
         getrandom::getrandom(&mut buf)?;
@@ -146,9 +233,33 @@ impl BrowserWindow {
     }
 
     fn load_content_url(&self, url: &str) {
-        *self.pending_browser_nav.lock().unwrap_or_else(|e| e.into_inner()) = Some(url.to_string());
-        if let Err(e) = self.content_webview.load_url(url) {
-            warn!("Failed to load URL {}: {}", url, e);
+        let target = Self::to_webview_url(url);
+        *self.pending_browser_nav.lock().unwrap_or_else(|e| e.into_inner()) = Some(target.clone());
+        if let Err(e) = self.content_webview.load_url(&target) {
+            warn!("Failed to load URL {}: {}", target, e);
+        }
+    }
+
+    pub fn update_webview_bounds(&self) {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let logical = self
+                .window
+                .inner_size()
+                .to_logical::<f64>(self.window.scale_factor());
+            let width = logical.width.max(1.0);
+            let height = logical.height.max(TOOLBAR_HEIGHT + 1.0);
+
+            let toolbar_bounds = wry::Rect {
+                position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(),
+                size: wry::dpi::LogicalSize::new(width, TOOLBAR_HEIGHT).into(),
+            };
+            let content_bounds = wry::Rect {
+                position: wry::dpi::LogicalPosition::new(0.0, TOOLBAR_HEIGHT).into(),
+                size: wry::dpi::LogicalSize::new(width, (height - TOOLBAR_HEIGHT).max(1.0)).into(),
+            };
+            let _ = self.toolbar_webview.set_bounds(toolbar_bounds);
+            let _ = self.content_webview.set_bounds(content_bounds);
         }
     }
     pub fn new(
@@ -167,11 +278,86 @@ impl BrowserWindow {
             .build(event_loop)?;
 
         let initial_url = initial_target_url.unwrap_or_else(|| config.homepage.clone());
+        let initial_webview_url = Self::to_webview_url(&initial_url);
         info!("Launching Golek Browser webview with initial homepage: {}", initial_url);
         let current_language = crate::i18n::Language::from_code(&config.language);
         let shared_lang = Arc::new(Mutex::new(current_language));
         let current_active_url = Arc::new(Mutex::new(String::new()));
-        let pending_browser_nav = Arc::new(Mutex::new(Some(initial_url.clone())));
+        let pending_browser_nav = Arc::new(Mutex::new(Some(initial_webview_url.clone())));
+
+        #[cfg(target_os = "windows")]
+        {
+            let proxy_menu = proxy.clone();
+            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+                let id = event.id.0.as_str();
+                match id {
+                    "new_tab" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::NewTab("golek://newtab".into()));
+                    }
+                    "reopen_closed_tab" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::ReopenClosedTab);
+                    }
+                    "history" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::Navigate("golek://history".into()));
+                    }
+                    "bookmarks" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::Navigate("golek://bookmarks".into()));
+                    }
+                    "downloads" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::Navigate("golek://downloads".into()));
+                    }
+                    "import" | "settings" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::Navigate("golek://settings".into()));
+                    }
+                    "google_login" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::OpenGoogleLogin);
+                    }
+                    "gemini" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::OpenGemini);
+                    }
+                    "toggle_window_controls" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::ToggleWindowControls);
+                    }
+                    "toggle_tab_close" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::ToggleTabCloseButtons);
+                    }
+                    "toggle_decorations" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::ToggleDecorations);
+                    }
+                    "lang:en" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::SetLanguage("en".into()));
+                    }
+                    "lang:id" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::SetLanguage("id".into()));
+                    }
+                    "lang:jv" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::SetLanguage("jv".into()));
+                    }
+                    "exit" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::CloseWindow);
+                    }
+                    "shield_toggle" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::ToggleShield(None));
+                    }
+                    "tab_reload" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::Reload);
+                    }
+                    _ => {
+                        if let Some(tab_id) = id.strip_prefix("tab_dup:").and_then(|s| s.parse::<usize>().ok()) {
+                            let _ = proxy_menu.send_event(BrowserEvent::DuplicateTab(tab_id));
+                        } else if let Some(tab_id) = id.strip_prefix("tab_pin:").and_then(|s| s.parse::<usize>().ok()) {
+                            let _ = proxy_menu.send_event(BrowserEvent::PinTab(tab_id));
+                        } else if let Some(tab_id) = id.strip_prefix("tab_close:").and_then(|s| s.parse::<usize>().ok()) {
+                            let _ = proxy_menu.send_event(BrowserEvent::CloseTab(tab_id));
+                        } else if let Some(tab_id) = id.strip_prefix("tab_close_others:").and_then(|s| s.parse::<usize>().ok()) {
+                            let _ = proxy_menu.send_event(BrowserEvent::CloseOtherTabs(tab_id));
+                        } else if let Some(tab_id) = id.strip_prefix("tab_close_right:").and_then(|s| s.parse::<usize>().ok()) {
+                            let _ = proxy_menu.send_event(BrowserEvent::CloseTabsToRight(tab_id));
+                        }
+                    }
+                }
+            }));
+        }
 
         // --- Toolbar Webview Builder ---
         let proxy_ipc = proxy.clone();
@@ -346,15 +532,14 @@ impl BrowserWindow {
                 PageLoadEvent::Started => {
                     let mut active = active_url_load.lock().unwrap_or_else(|e| e.into_inner());
                     // Revoke internal status immediately if navigating away from golek://
-                    if active.to_ascii_lowercase().starts_with("golek://")
-                        && !url.trim().to_ascii_lowercase().starts_with("golek://")
-                    {
+                    if Self::is_internal_url(&active) && !Self::is_internal_url(&url) {
                         active.clear();
                     }
                 }
                 PageLoadEvent::Finished => {
-                    *active_url_load.lock().unwrap_or_else(|e| e.into_inner()) = url.clone();
-                    let _ = proxy_load.send_event(BrowserEvent::PageLoaded(url));
+                    let normalized = Self::normalize_internal_url(&url);
+                    *active_url_load.lock().unwrap_or_else(|e| e.into_inner()) = normalized.clone();
+                    let _ = proxy_load.send_event(BrowserEvent::PageLoaded(normalized));
                 }
             }
         };
@@ -381,7 +566,7 @@ impl BrowserWindow {
             let trimmed = url.trim();
             let trimmed_lower = trimmed.to_ascii_lowercase();
             let current_url = active_url_nav.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let is_internal = current_url.to_ascii_lowercase().starts_with("golek://");
+            let is_internal = Self::is_internal_url(&current_url);
 
             if trimmed_lower.starts_with("golek-action://") {
                 if !is_internal {
@@ -434,7 +619,7 @@ impl BrowserWindow {
                 return false;
             }
 
-            if trimmed_lower.starts_with("golek://") || trimmed_lower.starts_with("file://") {
+            if Self::is_internal_url(trimmed) || trimmed_lower.starts_with("file://") {
                 return true;
             }
 
@@ -657,14 +842,14 @@ impl BrowserWindow {
         let shortcut_ipc = shortcut_token.clone();
         let token_proto = secret_token.clone();
         let content_builder = WebViewBuilder::new_with_web_context(&mut web_context)
-            .with_user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            .with_url(&initial_url)
+            .with_user_agent(Self::default_user_agent())
+            .with_url(&initial_webview_url)
             .with_devtools(!config.incognito)
             .with_initialization_script(&shortcuts_script)
             .with_ipc_handler(move |req: wry::http::Request<String>| {
                 let req_uri = req.uri().to_string();
-                // A request is internal ONLY if WebKit's request origin URI confirms it is golek://
-                let is_internal = req_uri.trim_start().to_ascii_lowercase().starts_with("golek://");
+                // A request is internal ONLY if the WebView request origin URI confirms it is golek:// or golek.localhost
+                let is_internal = Self::is_internal_url(&req_uri);
                 Self::dispatch_content_ipc_str_with_shortcut(
                     req.body(),
                     &proxy_content_ipc,
@@ -682,8 +867,7 @@ impl BrowserWindow {
                 use std::sync::atomic::Ordering;
                 let uri = req.uri().to_string();
                 let current_lang = *shared_lang_for_proto.lock().unwrap_or_else(|e| e.into_inner());
-                let stripped = uri.trim_start_matches("golek://");
-                let page = stripped.split(['/', '?', '#']).next().unwrap_or("newtab");
+                let page = Self::extract_internal_page(&uri);
                 let csp_nonce = match Self::generate_random_hex_token() {
                     Ok(n) => n,
                     Err(e) => {
@@ -743,8 +927,27 @@ impl BrowserWindow {
 
         #[cfg(not(target_os = "linux"))]
         let (toolbar_webview, content_webview) = {
-            let tb = toolbar_builder.build(&window)?;
-            let cb = content_builder.build(&window)?;
+            let logical = window
+                .inner_size()
+                .to_logical::<f64>(window.scale_factor());
+            let width = logical.width.max(1.0);
+            let height = logical.height.max(TOOLBAR_HEIGHT + 1.0);
+
+            let toolbar_bounds = wry::Rect {
+                position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(),
+                size: wry::dpi::LogicalSize::new(width, TOOLBAR_HEIGHT).into(),
+            };
+            let content_bounds = wry::Rect {
+                position: wry::dpi::LogicalPosition::new(0.0, TOOLBAR_HEIGHT).into(),
+                size: wry::dpi::LogicalSize::new(width, (height - TOOLBAR_HEIGHT).max(1.0)).into(),
+            };
+
+            let tb = toolbar_builder
+                .with_bounds(toolbar_bounds)
+                .build_as_child(&window)?;
+            let cb = content_builder
+                .with_bounds(content_bounds)
+                .build_as_child(&window)?;
             (tb, cb)
         };
 
@@ -1229,6 +1432,7 @@ impl BrowserWindow {
             BrowserEvent::MaximizeWindow => {
                 let is_max = !self.window.is_maximized();
                 self.window.set_maximized(is_max);
+                self.update_webview_bounds();
                 self.sync_toolbar_state();
             }
             BrowserEvent::CloseWindow => {
@@ -1248,6 +1452,7 @@ impl BrowserWindow {
                     None
                 };
                 self.window.set_fullscreen(mode);
+                self.update_webview_bounds();
                 info!("Fullscreen toggled to: {}", self.is_fullscreen);
             }
             BrowserEvent::OpenMenu => {
@@ -1385,6 +1590,51 @@ impl BrowserWindow {
                     menu.show_all();
                     menu.popup_at_widget(gtk_win.upcast_ref::<gtk::Widget>(), gtk::gdk::Gravity::NorthEast, gtk::gdk::Gravity::NorthEast, None);
                 }
+                #[cfg(target_os = "windows")]
+                {
+                    let lang = self.current_language;
+                    let menu = Menu::new();
+                    let _ = menu.append(&MenuItem::with_id("new_tab", lang.new_tab(), true, None));
+                    let _ = menu.append(&MenuItem::with_id("reopen_closed_tab", lang.reopen_closed_tab(), true, None));
+                    let _ = menu.append(&MenuItem::with_id("history", lang.history(), true, None));
+                    let _ = menu.append(&MenuItem::with_id("bookmarks", lang.bookmarks(), true, None));
+                    let _ = menu.append(&MenuItem::with_id("downloads", lang.downloads(), true, None));
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&MenuItem::with_id("import", lang.import_data(), true, None));
+                    let _ = menu.append(&MenuItem::with_id("google_login", lang.google_login(), true, None));
+                    let _ = menu.append(&MenuItem::with_id("gemini", lang.gemini_ai(), true, None));
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&CheckMenuItem::with_id("toggle_window_controls", lang.toggle_window_controls(), true, self.show_window_controls, None));
+                    let _ = menu.append(&CheckMenuItem::with_id("toggle_tab_close", lang.toggle_tab_close_btn(), true, self.show_tab_close_buttons, None));
+                    let _ = menu.append(&CheckMenuItem::with_id("toggle_decorations", lang.toggle_system_titlebar(), true, self.decorations_enabled, None));
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+
+                    let lang_submenu = Submenu::new(lang.language_menu(), true);
+                    for candidate in [
+                        crate::i18n::Language::English,
+                        crate::i18n::Language::Indonesian,
+                        crate::i18n::Language::Javanese,
+                    ] {
+                        let _ = lang_submenu.append(&CheckMenuItem::with_id(
+                            format!("lang:{}", candidate.code()),
+                            candidate.display_name(),
+                            true,
+                            candidate == lang,
+                            None,
+                        ));
+                    }
+                    let _ = menu.append(&lang_submenu);
+                    let _ = menu.append(&MenuItem::with_id("settings", lang.settings(), true, None));
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&MenuItem::with_id("exit", lang.exit_browser(), true, None));
+
+                    let hwnd = self.window.hwnd();
+                    // SAFETY: hwnd is a valid Win32 window handle owned by self.window on the main UI thread.
+                    unsafe {
+                        menu.attach_menu_subclass_for_hwnd(hwnd);
+                        let _ = menu.show_context_menu_for_hwnd(hwnd, None);
+                    }
+                }
             }
             BrowserEvent::OpenTabContextMenu(tab_id, _coords) => {
                 #[cfg(target_os = "linux")]
@@ -1482,6 +1732,33 @@ impl BrowserWindow {
                     menu.show_all();
                     menu.popup_at_widget(gtk_win.upcast_ref::<gtk::Widget>(), gtk::gdk::Gravity::NorthWest, gtk::gdk::Gravity::NorthWest, None);
                 }
+                #[cfg(target_os = "windows")]
+                {
+                    let lang = self.current_language;
+                    let menu = Menu::new();
+                    let _ = menu.append(&MenuItem::with_id("new_tab", lang.new_tab(), true, None));
+                    let _ = menu.append(&MenuItem::with_id("tab_reload", lang.reload(), true, None));
+                    let _ = menu.append(&MenuItem::with_id(format!("tab_dup:{}", tab_id), lang.duplicate_tab(), true, None));
+                    let is_pinned = self.tab_manager.tabs().iter().find(|t| t.id == tab_id).map(|t| t.is_pinned).unwrap_or(false);
+                    let pin_label = if is_pinned { lang.unpin_tab() } else { lang.pin_tab() };
+                    let _ = menu.append(&MenuItem::with_id(format!("tab_pin:{}", tab_id), pin_label, true, None));
+                    let _ = menu.append(&MenuItem::with_id("reopen_closed_tab", lang.reopen_closed_tab(), true, None));
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&MenuItem::with_id(format!("tab_close:{}", tab_id), lang.close_tab(), true, None));
+                    let _ = menu.append(&MenuItem::with_id(format!("tab_close_others:{}", tab_id), lang.close_other_tabs(), true, None));
+                    let _ = menu.append(&MenuItem::with_id(format!("tab_close_right:{}", tab_id), lang.close_tabs_to_right(), true, None));
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&CheckMenuItem::with_id("toggle_window_controls", lang.toggle_window_controls(), true, self.show_window_controls, None));
+                    let _ = menu.append(&CheckMenuItem::with_id("toggle_tab_close", lang.toggle_tab_close_btn(), true, self.show_tab_close_buttons, None));
+                    let _ = menu.append(&CheckMenuItem::with_id("toggle_decorations", lang.toggle_system_titlebar(), true, self.decorations_enabled, None));
+
+                    let hwnd = self.window.hwnd();
+                    // SAFETY: hwnd is a valid Win32 window handle owned by self.window on the main UI thread.
+                    unsafe {
+                        menu.attach_menu_subclass_for_hwnd(hwnd);
+                        let _ = menu.show_context_menu_for_hwnd(hwnd, None);
+                    }
+                }
             }
             BrowserEvent::OpenShieldMenu => {
                 #[cfg(target_os = "linux")]
@@ -1518,6 +1795,26 @@ impl BrowserWindow {
                     let gtk_win = self.window.gtk_window();
                     menu.show_all();
                     menu.popup_at_widget(gtk_win.upcast_ref::<gtk::Widget>(), gtk::gdk::Gravity::NorthEast, gtk::gdk::Gravity::NorthEast, None);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let lang = self.current_language;
+                    let menu = Menu::new();
+                    let (enabled, count) = {
+                        let s = self.shield.lock().unwrap_or_else(|e| e.into_inner());
+                        (s.is_enabled(), s.get_blocked_count())
+                    };
+                    let _ = menu.append(&CheckMenuItem::with_id("shield_toggle", lang.shield_protection(), true, enabled, None));
+                    let _ = menu.append(&MenuItem::with_id("shield_count_readonly", lang.shield_blocked_count(count), false, None));
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&MenuItem::with_id("settings", lang.open_shield_settings(), true, None));
+
+                    let hwnd = self.window.hwnd();
+                    // SAFETY: hwnd is a valid Win32 window handle owned by self.window on the main UI thread.
+                    unsafe {
+                        menu.attach_menu_subclass_for_hwnd(hwnd);
+                        let _ = menu.show_context_menu_for_hwnd(hwnd, None);
+                    }
                 }
             }
             BrowserEvent::DuplicateTab(id) => {
@@ -1716,6 +2013,26 @@ impl BrowserWindow {
                     let gtk_win = self.window.gtk_window();
                     menu.show_all();
                     menu.popup_at_widget(gtk_win.upcast_ref::<gtk::Widget>(), gtk::gdk::Gravity::NorthWest, gtk::gdk::Gravity::NorthWest, None);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let lang = self.current_language;
+                    let menu = Menu::new();
+                    let _ = menu.append(&MenuItem::with_id("new_tab", lang.new_tab(), true, None));
+                    let _ = menu.append(&MenuItem::with_id("reopen_closed_tab", lang.reopen_closed_tab(), true, None));
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&CheckMenuItem::with_id("toggle_window_controls", lang.toggle_window_controls(), true, self.show_window_controls, None));
+                    let _ = menu.append(&CheckMenuItem::with_id("toggle_tab_close", lang.toggle_tab_close_btn(), true, self.show_tab_close_buttons, None));
+                    let _ = menu.append(&CheckMenuItem::with_id("toggle_decorations", lang.toggle_system_titlebar(), true, self.decorations_enabled, None));
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&MenuItem::with_id("settings", lang.settings(), true, None));
+
+                    let hwnd = self.window.hwnd();
+                    // SAFETY: hwnd is a valid Win32 window handle owned by self.window on the main UI thread.
+                    unsafe {
+                        menu.attach_menu_subclass_for_hwnd(hwnd);
+                        let _ = menu.show_context_menu_for_hwnd(hwnd, None);
+                    }
                 }
             }
         }
@@ -2069,6 +2386,21 @@ mod tests {
         assert!(BrowserWindow::is_dangerous_download("downloaded_file", "https://example.com/drop.ps1"));
         assert!(!BrowserWindow::is_dangerous_download("report.pdf", "https://example.com/report.pdf"));
         assert!(!BrowserWindow::is_dangerous_download("archive.zip", "https://example.com/archive.zip"));
+    }
+
+    #[test]
+    fn test_internal_url_cross_platform_helpers() {
+        assert!(BrowserWindow::is_internal_url("golek://newtab"));
+        assert!(BrowserWindow::is_internal_url("http://golek.localhost/newtab"));
+        assert!(BrowserWindow::is_internal_url("https://golek.localhost/settings"));
+        assert!(!BrowserWindow::is_internal_url("http://golek.localhost.evil.com/settings"));
+        assert!(!BrowserWindow::is_internal_url("https://example.com"));
+
+        assert_eq!(BrowserWindow::extract_internal_page("golek://settings"), "settings");
+        assert_eq!(BrowserWindow::extract_internal_page("http://golek.localhost/history?q=1"), "history");
+        assert_eq!(BrowserWindow::extract_internal_page("https://golek.localhost/"), "newtab");
+        assert_eq!(BrowserWindow::normalize_internal_url("http://golek.localhost/bookmarks"), "golek://bookmarks");
+        assert_eq!(BrowserWindow::normalize_internal_url("https://example.com"), "https://example.com");
     }
 
     #[test]

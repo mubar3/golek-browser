@@ -15,11 +15,12 @@ permissions:
 
 jobs:
   build:
-    name: Build & Package Release
-    runs-on: ubuntu-latest
-    outputs:
-      hashes: ${{ steps.hash.outputs.hashes }}
-      tag: ${{ steps.tag.outputs.tag }}
+    name: Build & Package Release (Linux & Windows)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     permissions:
       contents: write
       id-token: write
@@ -28,6 +29,7 @@ jobs:
     steps:
       - name: Determine Release Tag
         id: tag
+        shell: bash
         run: |
           RELEASE_TAG="${{ github.event.release.tag_name || inputs.tag || 'v0.1.0' }}"
           echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
@@ -35,7 +37,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install System Dependencies
+      - name: Install Linux System Dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
@@ -49,8 +52,9 @@ jobs:
       - name: Build Release Binary
         run: cargo build --release --locked
 
-      - name: Package Distribution Bundle
-        id: package
+      - name: Package Linux Distribution Bundle
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
           RELEASE_TAG="${{ steps.tag.outputs.tag }}"
           BUNDLE_DIR="golek-${RELEASE_TAG}-linux-x86_64"
@@ -67,37 +71,35 @@ jobs:
           tar -czvf "${ARCHIVE_NAME}" "${BUNDLE_DIR}"
           sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
           rm -rf "${BUNDLE_DIR}"
-          cd ..
+
+      - name: Package Windows Distribution Bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.tag.outputs.tag }}"
+          $bundleDir = "golek-$tag-windows-x86_64"
+          $archiveName = "$bundleDir.zip"
+
+          New-Item -ItemType Directory -Force -Path "dist\$bundleDir" | Out-Null
+          Copy-Item "target\release\golek.exe" "dist\$bundleDir\"
+          Copy-Item "README.md" "dist\$bundleDir\"
+          Copy-Item "LICENSE" "dist\$bundleDir\"
+          Copy-Item "assets\golek.svg" "dist\$bundleDir\"
+
+          Compress-Archive -Path "dist\$bundleDir" -DestinationPath "dist\$archiveName" -Force
+          $hash = (Get-FileHash "dist\$archiveName" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archiveName" | Out-File -Encoding ascii "dist\$archiveName.sha256"
+          Remove-Item -Recurse -Force "dist\$bundleDir"
 
       - name: Upload Artifacts to Release
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           RELEASE_TAG="${{ steps.tag.outputs.tag }}"
           gh release upload "${RELEASE_TAG}" dist/* --clobber || true
 
-      - name: Generate Subject Hashes for OpenSSF SLSA
-        id: hash
-        run: |
-          cd dist
-          # Output base64-encoded sha256 hashes of release artifacts for OpenSSF SLSA generator
-          echo "hashes=$(sha256sum * | base64 -w0)" >> "$GITHUB_OUTPUT"
-
       - name: Generate GitHub Artifact Attestation
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: 'dist/*'
-
-  provenance:
-    name: Generate OpenSSF SLSA Level 3 Provenance
-    needs: [build]
-    permissions:
-      id-token: write   # Required to sign provenance with Sigstore
-      contents: write   # Required to upload .intoto.jsonl to release
-      actions: read     # Required for SLSA generator telemetry
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
-    with:
-      base64-subjects: "${{ needs.build.outputs.hashes }}"
-      upload-assets: true
-      upload-tag-name: "${{ needs.build.outputs.tag }}"
-      provenance-name: "golek-${{ needs.build.outputs.tag }}.intoto.jsonl"

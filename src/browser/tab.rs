@@ -11,6 +11,65 @@ pub struct Tab {
     pub is_pinned: bool,
     #[serde(default)]
     pub keep_alive: bool,
+    #[serde(skip)]
+    pub nav_history: Vec<String>,
+    #[serde(skip)]
+    pub nav_index: usize,
+    #[serde(skip)]
+    pub restoring_history: bool,
+}
+
+impl Tab {
+    fn sync_nav_flags(&mut self) {
+        self.can_go_back = self.nav_index > 0;
+        self.can_go_forward = self.nav_index + 1 < self.nav_history.len();
+    }
+
+    pub fn record_navigation(&mut self, url: &str) {
+        if self.restoring_history {
+            self.restoring_history = false;
+            self.url = url.to_string();
+            if let Some(current) = self.nav_history.get_mut(self.nav_index) {
+                *current = url.to_string();
+            }
+            self.sync_nav_flags();
+            return;
+        }
+        if self.nav_history.is_empty() {
+            self.nav_history.push(url.to_string());
+            self.nav_index = 0;
+        } else if self.nav_history.get(self.nav_index).map(|u| u.as_str()) != Some(url) {
+            self.nav_history.truncate(self.nav_index + 1);
+            self.nav_history.push(url.to_string());
+            self.nav_index = self.nav_history.len() - 1;
+        }
+        self.url = url.to_string();
+        self.sync_nav_flags();
+    }
+
+    pub fn step_back(&mut self) -> Option<String> {
+        if self.nav_index == 0 {
+            return None;
+        }
+        self.nav_index -= 1;
+        let target = self.nav_history.get(self.nav_index)?.clone();
+        self.url = target.clone();
+        self.restoring_history = true;
+        self.sync_nav_flags();
+        Some(target)
+    }
+
+    pub fn step_forward(&mut self) -> Option<String> {
+        if self.nav_index + 1 >= self.nav_history.len() {
+            return None;
+        }
+        self.nav_index += 1;
+        let target = self.nav_history.get(self.nav_index)?.clone();
+        self.url = target.clone();
+        self.restoring_history = true;
+        self.sync_nav_flags();
+        Some(target)
+    }
 }
 
 pub struct TabManager {
@@ -37,6 +96,9 @@ impl TabManager {
             blocked_count: 0,
             is_pinned: false,
             keep_alive: false,
+            nav_history: vec![initial_url.to_string()],
+            nav_index: 0,
+            restoring_history: false,
         };
         Self {
             tabs: vec![initial_tab],
@@ -58,6 +120,9 @@ impl TabManager {
             blocked_count: 0,
             is_pinned: false,
             keep_alive: false,
+            nav_history: vec![url.to_string()],
+            nav_index: 0,
+            restoring_history: false,
         };
         self.tabs.push(tab);
         self.active_id = id;
@@ -85,12 +150,15 @@ impl TabManager {
         let new_tab = Tab {
             id: new_id,
             title: original.title,
-            url: original.url,
+            url: original.url.clone(),
             can_go_back: false,
             can_go_forward: false,
             blocked_count: 0,
             is_pinned: false,
             keep_alive: false,
+            nav_history: vec![original.url],
+            nav_index: 0,
+            restoring_history: false,
         };
 
         let insert_idx = if original.is_pinned {
@@ -246,6 +314,9 @@ impl TabManager {
             self.tabs[0].keep_alive = false;
             self.tabs[0].can_go_back = false;
             self.tabs[0].can_go_forward = false;
+            self.tabs[0].nav_history = vec!["golek://newtab".to_string()];
+            self.tabs[0].nav_index = 0;
+            self.tabs[0].restoring_history = false;
             self.push_closed_tab(old_url);
             return Some(self.active_id);
         }
@@ -471,5 +542,33 @@ mod tests {
         assert_eq!(manager.toggle_keep_alive(1), Some(false));
         assert!(!manager.tabs()[0].keep_alive);
         assert_eq!(manager.toggle_keep_alive(999), None);
+    }
+
+    #[test]
+    fn test_per_tab_back_forward_isolation() {
+        let mut manager = TabManager::new("https://a1.com");
+        manager.active_tab_mut().unwrap().record_navigation("https://a2.com");
+        manager.active_tab_mut().unwrap().record_navigation("https://a3.com");
+        assert!(manager.active_tab().unwrap().can_go_back);
+        assert!(!manager.active_tab().unwrap().can_go_forward);
+
+        let tab_b = manager.new_tab("https://b1.com");
+        manager.active_tab_mut().unwrap().record_navigation("https://b2.com");
+        assert_eq!(manager.active_id(), tab_b);
+
+        // Switch back to Tab A and step back: must go to a2.com, never b1.com/b2.com
+        assert!(manager.switch_tab(1));
+        manager.active_tab_mut().unwrap().restoring_history = true;
+        manager.active_tab_mut().unwrap().record_navigation("https://a3.com");
+        assert_eq!(manager.active_tab_mut().unwrap().step_back().as_deref(), Some("https://a2.com"));
+        manager.active_tab_mut().unwrap().record_navigation("https://a2.com");
+        assert_eq!(manager.active_tab().unwrap().url, "https://a2.com");
+        assert!(manager.active_tab().unwrap().can_go_back);
+        assert!(manager.active_tab().unwrap().can_go_forward);
+
+        // Step forward on Tab A returns to a3.com
+        assert_eq!(manager.active_tab_mut().unwrap().step_forward().as_deref(), Some("https://a3.com"));
+        manager.active_tab_mut().unwrap().record_navigation("https://a3.com");
+        assert!(!manager.active_tab().unwrap().can_go_forward);
     }
 }

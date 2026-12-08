@@ -188,6 +188,14 @@ impl Language {
         }
     }
 
+    pub fn passwords(&self) -> &'static str {
+        match self {
+            Language::English => "Saved Passwords",
+            Language::Indonesian => "Kata Sandi Tersimpan",
+            Language::Javanese => "Tembung Sandi Disimpen",
+        }
+    }
+
     pub fn settings(&self) -> &'static str {
         match self {
             Language::English => "Settings",

@@ -1,9 +1,121 @@
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+/// Kunci utama untuk enkripsi/dekripsi kata sandi di SQLite (`golek.db`).
+/// Anda dapat mengubah string kunci di fungsi ini sesuai keinginan sebelum kompilasi.
+pub fn credential_master_key() -> &'static str {
+    "GolekBrowser-ChangeThisSecretKey-2026!"
+}
+
+fn derive_keystream_block(key: &[u8], nonce: &[u8; 16], counter: u32) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"golek-cred-stream-v1");
+    hasher.update(key);
+    hasher.update(nonce);
+    hasher.update(counter.to_le_bytes());
+    hasher.finalize().into()
+}
+
+fn compute_auth_tag(key: &[u8], nonce: &[u8; 16], ciphertext: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"golek-cred-mac-v1");
+    hasher.update(key);
+    hasher.update(nonce);
+    hasher.update(ciphertext);
+    hasher.finalize().into()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for chunk in bytes.chunks_exact(2) {
+        let s = std::str::from_utf8(chunk).ok()?;
+        let val = u8::from_str_radix(s, 16).ok()?;
+        out.push(val);
+    }
+    Some(out)
+}
+
+/// Mengenkripsi password menggunakan kunci dari `credential_master_key()`.
+pub fn encrypt_credential_password(plaintext: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let key = credential_master_key().as_bytes();
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce)
+        .map_err(|e| format!("Failed to generate credential nonce: {}", e))?;
+
+    let plain_bytes = plaintext.as_bytes();
+    let mut ciphertext = Vec::with_capacity(plain_bytes.len());
+    for (idx, chunk) in plain_bytes.chunks(32).enumerate() {
+        let block = derive_keystream_block(key, &nonce, idx as u32);
+        for (i, &b) in chunk.iter().enumerate() {
+            ciphertext.push(b ^ block[i]);
+        }
+    }
+    let tag = compute_auth_tag(key, &nonce, &ciphertext);
+    Ok(format!(
+        "enc:v1:{}:{}:{}",
+        hex_encode(&nonce),
+        hex_encode(&ciphertext),
+        hex_encode(&tag)
+    ))
+}
+
+/// Mendekripsi password tersimpan menggunakan kunci dari `credential_master_key()`.
+pub fn decrypt_credential_password(stored: &str) -> String {
+    let Some(rest) = stored.strip_prefix("enc:v1:") else {
+        // Fallback kompatibilitas untuk data lama yang belum terenkripsi
+        return stored.to_string();
+    };
+    let mut parts = rest.split(':');
+    let (Some(nonce_hex), Some(ct_hex), Some(tag_hex), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return String::new();
+    };
+    let (Some(nonce_vec), Some(ciphertext), Some(tag_vec)) = (
+        hex_decode(nonce_hex),
+        hex_decode(ct_hex),
+        hex_decode(tag_hex),
+    ) else {
+        return String::new();
+    };
+    let Ok(nonce): Result<[u8; 16], _> = nonce_vec.try_into() else {
+        return String::new();
+    };
+
+    let key = credential_master_key().as_bytes();
+    let expected_tag = compute_auth_tag(key, &nonce, &ciphertext);
+    if tag_vec.len() != expected_tag.len()
+        || tag_vec
+            .iter()
+            .zip(expected_tag.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            != 0
+    {
+        return String::new();
+    }
+
+    let mut plaintext = Vec::with_capacity(ciphertext.len());
+    for (idx, chunk) in ciphertext.chunks(32).enumerate() {
+        let block = derive_keystream_block(key, &nonce, idx as u32);
+        for (i, &b) in chunk.iter().enumerate() {
+            plaintext.push(b ^ block[i]);
+        }
+    }
+    String::from_utf8(plaintext).unwrap_or_default()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -31,6 +143,16 @@ pub struct DownloadEntry {
     pub path: String,
     pub timestamp: String,
     pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialEntry {
+    pub id: i64,
+    pub domain: String,
+    pub username: String,
+    pub password: String,
+    pub include_subdomains: bool,
+    pub updated_at: String,
 }
 
 #[derive(Clone)]
@@ -108,9 +230,20 @@ impl StorageEngine {
                 status TEXT NOT NULL DEFAULT 'completed'
             );
 
+            CREATE TABLE IF NOT EXISTS credentials (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                domain TEXT NOT NULL,
+                username TEXT NOT NULL,
+                password TEXT NOT NULL,
+                include_subdomains INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL,
+                UNIQUE(domain, username)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_history_time ON history(visit_time DESC);
             CREATE INDEX IF NOT EXISTS idx_bookmarks_folder ON bookmarks(folder);
             CREATE INDEX IF NOT EXISTS idx_downloads_id ON downloads(id DESC);
+            CREATE INDEX IF NOT EXISTS idx_credentials_domain ON credentials(domain);
             ",
         )?;
         Ok(())
@@ -406,6 +539,113 @@ impl StorageEngine {
         conn.execute("DELETE FROM downloads", [])?;
         Ok(())
     }
+
+    pub fn normalize_credential_domain(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let host = if let Ok(parsed) = url::Url::parse(trimmed) {
+            parsed.host_str().unwrap_or(trimmed).to_string()
+        } else {
+            trimmed
+                .trim_start_matches("*.")
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_string()
+        };
+        host.trim_start_matches("*.")
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    }
+
+    pub fn save_credential(
+        &self,
+        domain_or_url: &str,
+        username: &str,
+        password: &str,
+        include_subdomains: bool,
+    ) -> Result<i64, Box<dyn std::error::Error>> {
+        let domain = Self::normalize_credential_domain(domain_or_url);
+        if domain.is_empty() || username.trim().is_empty() || password.is_empty() {
+            return Err("Domain, username, and password must not be empty".into());
+        }
+        let encrypted_password = encrypt_credential_password(password)?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let id: i64 = conn.query_row(
+            "
+            INSERT INTO credentials (domain, username, password, include_subdomains, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(domain, username) DO UPDATE SET
+                password = ?3,
+                include_subdomains = ?4,
+                updated_at = ?5
+            RETURNING id
+            ",
+            params![
+                domain,
+                username.trim(),
+                encrypted_password,
+                if include_subdomains { 1 } else { 0 },
+                now
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn get_credentials(&self) -> Result<Vec<CredentialEntry>, Box<dyn std::error::Error>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, domain, username, password, include_subdomains, updated_at FROM credentials ORDER BY domain ASC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let stored_password: String = row.get(3)?;
+            Ok(CredentialEntry {
+                id: row.get(0)?,
+                domain: row.get(1)?,
+                username: row.get(2)?,
+                password: decrypt_credential_password(&stored_password),
+                include_subdomains: row.get::<_, i64>(4)? != 0,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row?);
+        }
+        Ok(list)
+    }
+
+    pub fn find_credentials_for_host(
+        &self,
+        host_or_url: &str,
+    ) -> Result<Vec<CredentialEntry>, Box<dyn std::error::Error>> {
+        let host = Self::normalize_credential_domain(host_or_url);
+        if host.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all = self.get_credentials()?;
+        let mut exact = Vec::new();
+        let mut subdomain = Vec::new();
+        for entry in all {
+            if entry.domain == host {
+                exact.push(entry);
+            } else if entry.include_subdomains && host.ends_with(&format!(".{}", entry.domain)) {
+                subdomain.push(entry);
+            }
+        }
+        exact.extend(subdomain);
+        Ok(exact)
+    }
+
+    pub fn delete_credential(&self, id: i64) -> Result<(), Box<dyn std::error::Error>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM credentials WHERE id = ?1", params![id])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -540,5 +780,72 @@ mod tests {
         let res = storage.search_history("100%").unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].url, "https://100%real.com");
+    }
+
+    #[test]
+    fn test_credentials_domain_and_subdomain_matching() {
+        let storage = StorageEngine::new_in_memory().unwrap();
+        let id1 = storage
+            .save_credential("https://example.com/login", "alice@example.com", "secret123", true)
+            .unwrap();
+        assert!(id1 > 0);
+        let id2 = storage
+            .save_credential("auth.other.org", "bob", "pass456", false)
+            .unwrap();
+        assert!(id2 > 0);
+
+        // Exact domain & subdomain match for example.com (include_subdomains = true)
+        let m_root = storage.find_credentials_for_host("example.com").unwrap();
+        assert_eq!(m_root.len(), 1);
+        assert_eq!(m_root[0].username, "alice@example.com");
+
+        let m_sub = storage.find_credentials_for_host("app.mail.example.com").unwrap();
+        assert_eq!(m_sub.len(), 1);
+        assert_eq!(m_sub[0].password, "secret123");
+
+        // Must NOT match unrelated domain suffix spoofing (e.g. badexample.com)
+        assert!(storage.find_credentials_for_host("badexample.com").unwrap().is_empty());
+
+        // include_subdomains = false only matches exact host auth.other.org
+        assert_eq!(storage.find_credentials_for_host("auth.other.org").unwrap().len(), 1);
+        assert!(storage.find_credentials_for_host("sub.auth.other.org").unwrap().is_empty());
+        assert!(storage.find_credentials_for_host("other.org").unwrap().is_empty());
+
+        storage.delete_credential(id1).unwrap();
+        assert_eq!(storage.get_credentials().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_credential_encryption_roundtrip_and_non_plaintext_db() {
+        let storage = StorageEngine::new_in_memory().unwrap();
+        let secret = "MySuperSecretPass!2026";
+        storage
+            .save_credential("app.example.com", "user@example.com", secret, true)
+            .unwrap();
+
+        // Verify raw SQLite column is encrypted and does not contain plaintext
+        let raw_db_val: String = {
+            let conn = storage.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT password FROM credentials WHERE username = 'user@example.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(raw_db_val.starts_with("enc:v1:"));
+        assert!(!raw_db_val.contains(secret));
+
+        // Verify decrypted output matches original password
+        let creds = storage.find_credentials_for_host("app.example.com").unwrap();
+        assert_eq!(creds.len(), 1);
+        assert_eq!(creds[0].password, secret);
+
+        // Verify random nonce produces different ciphertexts for same input
+        let c1 = encrypt_credential_password(secret).unwrap();
+        let c2 = encrypt_credential_password(secret).unwrap();
+        assert_ne!(c1, c2);
+        assert_eq!(decrypt_credential_password(&c1), secret);
+        assert_eq!(decrypt_credential_password(&c2), secret);
     }
 }

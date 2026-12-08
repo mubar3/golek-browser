@@ -49,4 +49,15 @@ pub enum BrowserEvent {
     OpenTabBarContextMenu(Option<(i32, i32)>),
     SetLanguage(String),
     ImportFinished(crate::importer::ImportSummary),
+    SaveCredential {
+        domain: String,
+        username: String,
+        password: String,
+        include_subdomains: bool,
+    },
+    DeleteCredential(i64),
+    RequestAutofill {
+        slot_id: usize,
+        url: String,
+    },
 }

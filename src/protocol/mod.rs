@@ -1195,6 +1195,24 @@ impl InternalPages {
             Language::Javanese => format!("Rust + Wry 0.57 + {} + kompatibilitas identitas Chrome natif.", engine_backend),
         };
 
+        let (pw_mgr_t, pw_mgr_d, pw_mgr_btn) = match lang {
+            Language::English => (
+                "Saved Passwords & Credentials",
+                "Manage saved logins for domains and subdomains with one-click autofill.",
+                "Manage Passwords",
+            ),
+            Language::Indonesian => (
+                "Kata Sandi & Kredensial Tersimpan",
+                "Kelola info login untuk domain dan subdomain dengan pengisian otomatis.",
+                "Kelola Kata Sandi",
+            ),
+            Language::Javanese => (
+                "Tembung Sandi & Kredensial Disimpen",
+                "Atur login sing disimpen kanggo domain lan subdomain kanthi isi otomatis.",
+                "Atur Tembung Sandi",
+            ),
+        };
+
         let (
             doc_title,
             header_title,
@@ -1614,6 +1632,13 @@ impl InternalPages {
       </div>
       <span class="badge green">{enabled_badge}</span>
     </div>
+    <div class="setting-row">
+      <div>
+        <div>{pw_mgr_t}</div>
+        <div class="setting-desc">{pw_mgr_d}</div>
+      </div>
+      <a class="btn-action" href="golek://passwords" style="text-decoration:none;">{pw_mgr_btn}</a>
+    </div>
   </div>
 
   <!-- Shields Section -->
@@ -1777,6 +1802,328 @@ impl InternalPages {
 "###
         )
     }
+
+    pub fn render_passwords(storage: &StorageEngine, lang: Language, token: &str) -> String {
+        Self::render_passwords_with_nonce(storage, lang, token, "")
+    }
+
+    pub fn render_passwords_with_nonce(
+        storage: &StorageEngine,
+        lang: Language,
+        token: &str,
+        nonce: &str,
+    ) -> String {
+        let nonce_attr = Self::nonce_attr(nonce);
+        let entries = storage.get_credentials().unwrap_or_default();
+        let dir = lang.direction();
+        let lang_code = lang.code();
+
+        let (
+            page_title,
+            subtitle,
+            domain_ph,
+            user_ph,
+            pass_ph,
+            subdomain_label,
+            save_btn_label,
+            show_label,
+            hide_label,
+            remove_label,
+            sub_badge_on,
+            sub_badge_off,
+            empty_label,
+            _saved_toast,
+        ) = match lang {
+            Language::English => (
+                "Saved Passwords",
+                "Save login credentials for an exact domain/subdomain or enable subdomain matching (*.domain.com).",
+                "Domain or subdomain (e.g. app.example.com or example.com)",
+                "Username or email",
+                "Password",
+                "Include all subdomains (*.domain)",
+                "Save Credential",
+                "Show",
+                "Hide",
+                "Remove",
+                "Domain + Subdomains",
+                "Exact Host Only",
+                "No saved credentials yet. Log in on any website or add one above.",
+                "Credential saved!",
+            ),
+            Language::Indonesian => (
+                "Kata Sandi Tersimpan",
+                "Simpan kredensial login untuk domain/subdomain tertentu atau aktifkan pencocokan subdomain (*.domain.com).",
+                "Domain atau subdomain (mis. app.example.com atau example.com)",
+                "Nama pengguna atau email",
+                "Kata sandi",
+                "Sertakan semua subdomain (*.domain)",
+                "Simpan Kredensial",
+                "Lihat",
+                "Sembunyikan",
+                "Hapus",
+                "Domain + Subdomain",
+                "Host Persis Saja",
+                "Belum ada kredensial tersimpan. Login di situs web atau tambahkan di atas.",
+                "Kredensial disimpan!",
+            ),
+            Language::Javanese => (
+                "Tembung Sandi Disimpen",
+                "Simpen kredensial login kanggo domain/subdomain tartamtu utawa aktifake subdomain (*.domain.com).",
+                "Domain utawa subdomain (contone app.example.com utawa example.com)",
+                "Jeneng panganggo utawa email",
+                "Tembung sandi",
+                "Kalebu kabeh subdomain (*.domain)",
+                "Simpen Kredensial",
+                "Deleng",
+                "Delikake",
+                "Busak",
+                "Domain + Subdomain",
+                "Host Persis Wae",
+                "Durung ana kredensial disimpen. Mlebu ing situs web utawa tambahake ing ndhuwur.",
+                "Kredensial disimpen!",
+            ),
+        };
+
+        let mut list_html = String::new();
+        for item in entries {
+            let safe_domain = escape_html(&item.domain);
+            let safe_user = escape_html(&item.username);
+            let safe_pass = escape_html(&item.password);
+            let badge_text = if item.include_subdomains {
+                sub_badge_on
+            } else {
+                sub_badge_off
+            };
+            let badge_class = if item.include_subdomains {
+                "scope-badge sub"
+            } else {
+                "scope-badge"
+            };
+            list_html.push_str(&format!(
+                r##"<div class="cred-item">
+                    <div class="cred-main">
+                        <div class="cred-domain"><span>{safe_domain}</span> <span class="{badge_class}">{badge_text}</span></div>
+                        <div class="cred-user">{safe_user}</div>
+                    </div>
+                    <input type="password" class="cred-pass" value="{safe_pass}" readonly>
+                    <button class="toggle-btn" type="button">{show_label}</button>
+                    <button class="del-btn" type="button" data-cred-id="{}">{remove_label}</button>
+                </div>"##,
+                item.id
+            ));
+        }
+
+        if list_html.is_empty() {
+            list_html = format!(r#"<div class="empty">{}</div>"#, empty_label);
+        }
+
+        format!(
+            r###"<!DOCTYPE html>
+<html lang="{lang_code}" dir="{dir}">
+<head>
+<meta charset="utf-8">
+<title>{page_title} - Golek</title>
+<style>
+  :root {{
+    --bg: #0f1013;
+    --card: #18191f;
+    --border: #282a33;
+    --accent: #00d2ff;
+    --text: #f0f2f5;
+    --secondary: #9aa0ad;
+    --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    direction: ltr;
+    text-align: left;
+    padding: 40px;
+    max-width: 900px;
+    margin: 0 auto;
+  }}
+  h1 {{ font-size: 26px; margin-bottom: 6px; }}
+  .subtitle {{ color: var(--secondary); font-size: 13px; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--border); }}
+  .add-card {{
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px;
+    margin-bottom: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }}
+  .form-row {{
+    display: grid;
+    grid-template-columns: 1.4fr 1fr 1fr;
+    gap: 10px;
+  }}
+  .input-field {{
+    background: #101116;
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 9px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    outline: none;
+  }}
+  .input-field:focus {{ border-color: var(--accent); }}
+  .form-actions {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+  }}
+  .check-wrap {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--secondary);
+    cursor: pointer;
+  }}
+  .save-btn {{
+    background: var(--accent);
+    border: none;
+    color: #050810;
+    padding: 8px 16px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+  }}
+  .save-btn:hover {{ opacity: 0.9; }}
+  .cred-list {{ display: flex; flex-direction: column; gap: 10px; }}
+  .cred-item {{
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 16px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }}
+  .cred-main {{ flex: 1; min-width: 0; }}
+  .cred-domain {{ font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
+  .cred-user {{ font-size: 12px; color: var(--secondary); margin-top: 2px; }}
+  .scope-badge {{
+    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.08);
+    color: var(--secondary);
+  }}
+  .scope-badge.sub {{
+    background: rgba(0, 210, 255, 0.14);
+    color: var(--accent);
+  }}
+  .cred-pass {{
+    background: #101116;
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    width: 160px;
+  }}
+  .toggle-btn {{
+    background: rgba(255,255,255,0.07);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 11px;
+  }}
+  .del-btn {{
+    background: transparent;
+    border: 1px solid var(--border);
+    color: #ef4444;
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 11px;
+  }}
+  .del-btn:hover {{ background: rgba(239, 68, 68, 0.12); }}
+  .empty {{ text-align: center; padding: 48px 0; color: var(--secondary); font-size: 14px; }}
+</style>
+</head>
+<body>
+  <h1>{page_title}</h1>
+  <p class="subtitle">{subtitle}</p>
+
+  <form class="add-card" id="add-cred-form">
+    <div class="form-row">
+      <input type="text" class="input-field" id="cred-domain" placeholder="{domain_ph}" required>
+      <input type="text" class="input-field" id="cred-user" placeholder="{user_ph}" required>
+      <input type="password" class="input-field" id="cred-pass" placeholder="{pass_ph}" required>
+    </div>
+    <div class="form-actions">
+      <label class="check-wrap">
+        <input type="checkbox" id="cred-subdomains" checked>
+        <span>{subdomain_label}</span>
+      </label>
+      <button type="submit" class="save-btn">{save_btn_label}</button>
+    </div>
+  </form>
+
+  <div class="cred-list">
+    {list_html}
+  </div>
+
+  <script{nonce_attr}>
+    function sendIpc(action, data) {{
+      const payload = JSON.stringify({{ action: action, token: "{token}", ...(data || {{}}) }});
+      if (window.ipc && typeof window.ipc.postMessage === 'function') {{
+        window.ipc.postMessage(payload);
+        return;
+      }}
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ipc) {{
+        window.webkit.messageHandlers.ipc.postMessage(payload);
+        return;
+      }}
+      window.location.href = 'golek-action://' + encodeURIComponent(payload);
+    }}
+
+    document.getElementById('add-cred-form').addEventListener('submit', (e) => {{
+      e.preventDefault();
+      const domain = document.getElementById('cred-domain').value.trim();
+      const username = document.getElementById('cred-user').value.trim();
+      const password = document.getElementById('cred-pass').value;
+      const include_subdomains = document.getElementById('cred-subdomains').checked;
+      if (!domain || !username || !password) return;
+      sendIpc('save_credential', {{ domain, username, password, include_subdomains }});
+      setTimeout(() => location.reload(), 250);
+    }});
+
+    document.querySelectorAll('.toggle-btn').forEach((btn) => {{
+      btn.addEventListener('click', () => {{
+        const input = btn.previousElementSibling;
+        if (!input) return;
+        const isPw = input.type === 'password';
+        input.type = isPw ? 'text' : 'password';
+        btn.textContent = isPw ? '{hide_label}' : '{show_label}';
+      }});
+    }});
+
+    document.querySelectorAll('.del-btn[data-cred-id]').forEach((btn) => {{
+      btn.addEventListener('click', () => {{
+        const id = parseInt(btn.getAttribute('data-cred-id'), 10);
+        if (!Number.isNaN(id)) {{
+          sendIpc('delete_credential', {{ id }});
+          setTimeout(() => location.reload(), 250);
+        }}
+      }});
+    }});
+  </script>
+</body>
+</html>
+"###
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1869,5 +2216,13 @@ mod tests {
         let settings_jv = InternalPages::render_settings_with_nonce(Language::Javanese, token, nonce);
         assert!(settings_jv.contains("<script nonce=\"nonce_deadbeef\">"));
         assert!(!settings_jv.contains("onclick="));
+
+        let storage = StorageEngine::new_in_memory().unwrap();
+        storage.save_credential("example.com", "user@example.com", "pw123", true).unwrap();
+        let pw_page = InternalPages::render_passwords_with_nonce(&storage, Language::English, token, nonce);
+        assert!(pw_page.contains("<script nonce=\"nonce_deadbeef\">"));
+        assert!(pw_page.contains("example.com"));
+        assert!(pw_page.contains("Domain + Subdomains"));
+        assert!(!pw_page.contains("onclick="));
     }
 }

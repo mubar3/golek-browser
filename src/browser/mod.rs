@@ -292,10 +292,12 @@ impl BrowserWindow {
         }
     }
 
-    fn activate_tab_view(&self, tab_id: usize) {
+    fn activate_tab_view(&mut self, tab_id: usize) {
         self.show_active_webview();
         if !self.dedicated_webviews.contains_key(&tab_id) {
-            if let Some(tab_url) = self.tab_manager.tab_by_id(tab_id).map(|t| t.url.clone()) {
+            if let Some(tab) = self.tab_manager.tab_by_id_mut(tab_id) {
+                tab.restoring_history = true;
+                let tab_url = tab.url.clone();
                 Self::load_slot_url(&self.shared_content, &tab_url);
             }
         }
@@ -572,6 +574,7 @@ impl BrowserWindow {
                     "history" => InternalPages::render_history_with_nonce(&storage_for_protocol, current_lang, &token_proto, &csp_nonce),
                     "bookmarks" => InternalPages::render_bookmarks_with_nonce(&storage_for_protocol, current_lang, &token_proto, &csp_nonce),
                     "downloads" => InternalPages::render_downloads_with_nonce(&storage_for_protocol, current_lang, &token_proto, &csp_nonce),
+                    "passwords" => InternalPages::render_passwords_with_nonce(&storage_for_protocol, current_lang, &token_proto, &csp_nonce),
                     "settings" => InternalPages::render_settings_with_nonce(current_lang, &token_proto, &csp_nonce),
                     _ => InternalPages::render_newtab_with_nonce(blocked_counter.load(Ordering::Relaxed), current_lang, &token_proto, &csp_nonce),
                 };
@@ -729,6 +732,9 @@ impl BrowserWindow {
                     }
                     "downloads" => {
                         let _ = proxy_menu.send_event(BrowserEvent::Navigate("golek://downloads".into()));
+                    }
+                    "passwords" => {
+                        let _ = proxy_menu.send_event(BrowserEvent::Navigate("golek://passwords".into()));
                     }
                     "import" | "settings" => {
                         let _ = proxy_menu.send_event(BrowserEvent::Navigate("golek://settings".into()));
@@ -1080,6 +1086,136 @@ impl BrowserWindow {
                         selectionBar.style.display = 'none';
                     }
                 });
+
+                // --- Credential Save Prompt & Subdomain/Domain Autofill ---
+                if (location.protocol === 'http:' || location.protocol === 'https:') {
+                    function findLoginFields(root) {
+                        const scope = root || document;
+                        const passInput = scope.querySelector('input[type="password"]');
+                        if (!passInput) return null;
+                        const form = passInput.form || scope;
+                        const candidates = Array.from(form.querySelectorAll('input[type="email"], input[type="text"], input[name*="user" i], input[name*="login" i], input[name*="email" i], input[autocomplete="username"]'));
+                        const userInput = candidates.find(el => el !== passInput && el.offsetParent !== null) || candidates[0] || null;
+                        return { userInput, passInput };
+                    }
+
+                    function showSavePrompt(host, username, password) {
+                        let bar = document.getElementById('golek-cred-save-bar');
+                        if (bar) bar.remove();
+                        bar = document.createElement('div');
+                        bar.id = 'golek-cred-save-bar';
+                        bar.style.cssText = 'position:fixed; top:12px; right:12px; z-index:2147483647; background:#18191f; border:1px solid #00d2ff; color:#f0f2f5; border-radius:10px; padding:10px 14px; font-family:system-ui,sans-serif; font-size:12px; box-shadow:0 10px 28px rgba(0,0,0,0.65); display:flex; align-items:center; gap:8px; max-width:440px;';
+                        const label = document.createElement('span');
+                        label.textContent = 'Save login for ' + host + '?';
+                        label.style.fontWeight = '600';
+
+                        const btnExact = document.createElement('button');
+                        btnExact.type = 'button';
+                        btnExact.textContent = 'Host Only';
+                        btnExact.style.cssText = 'background:#242731; border:1px solid #383c4a; color:#f0f2f5; padding:4px 8px; border-radius:6px; cursor:pointer; font-size:11px;';
+
+                        const btnSub = document.createElement('button');
+                        btnSub.type = 'button';
+                        btnSub.textContent = '+ Subdomains';
+                        btnSub.style.cssText = 'background:#00d2ff; border:none; color:#050810; padding:4px 9px; border-radius:6px; cursor:pointer; font-size:11px; font-weight:700;';
+
+                        const btnClose = document.createElement('button');
+                        btnClose.type = 'button';
+                        btnClose.textContent = '✕';
+                        btnClose.style.cssText = 'background:transparent; border:none; color:#9aa0ad; cursor:pointer; font-size:13px; padding:0 4px;';
+
+                        function sendSave(includeSub) {
+                            if (!nativeIpcPost) return;
+                            const obj = _create(null);
+                            obj.action = 'save_credential';
+                            obj.token = _ipcToken;
+                            obj.domain = host;
+                            obj.username = username;
+                            obj.password = password;
+                            obj.include_subdomains = includeSub;
+                            nativeIpcPost(_stringify(obj));
+                            bar.remove();
+                        }
+                        btnExact.onclick = () => sendSave(false);
+                        btnSub.onclick = () => sendSave(true);
+                        btnClose.onclick = () => bar.remove();
+
+                        bar.appendChild(label);
+                        bar.appendChild(btnExact);
+                        bar.appendChild(btnSub);
+                        bar.appendChild(btnClose);
+                        document.body.appendChild(bar);
+                        setTimeout(() => { if (bar.parentNode) bar.remove(); }, 15000);
+                    }
+
+                    document.addEventListener('submit', function(e) {
+                        if (!e.isTrusted) return;
+                        const fields = findLoginFields(e.target);
+                        if (!fields || !fields.passInput.value) return;
+                        const username = fields.userInput ? fields.userInput.value.trim() : '';
+                        if (!username) return;
+                        showSavePrompt(location.hostname, username, fields.passInput.value);
+                    }, true);
+
+                    window.__golekOfferAutofill = function(creds) {
+                        if (!Array.isArray(creds) || creds.length === 0) return;
+                        const fields = findLoginFields(document);
+                        if (!fields) return;
+                        let pill = document.getElementById('golek-autofill-pill');
+                        if (pill) pill.remove();
+                        pill = document.createElement('div');
+                        pill.id = 'golek-autofill-pill';
+                        pill.style.cssText = 'position:fixed; bottom:16px; right:16px; z-index:2147483647; background:#18191f; border:1px solid #00d2ff; color:#f0f2f5; border-radius:10px; padding:8px 12px; font-family:system-ui,sans-serif; font-size:12px; box-shadow:0 8px 24px rgba(0,0,0,0.6); display:flex; align-items:center; gap:8px;';
+                        const first = creds[0];
+                        const btnFill = document.createElement('button');
+                        btnFill.type = 'button';
+                        btnFill.textContent = 'Fill ' + first.username + ' (' + first.domain + ')';
+                        btnFill.style.cssText = 'background:#00d2ff; border:none; color:#050810; padding:4px 10px; border-radius:6px; cursor:pointer; font-size:11px; font-weight:700;';
+                        function setNativeInputValue(el, val) {
+                            if (!el) return;
+                            el.focus();
+                            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                            if (setter) {
+                                setter.call(el, val);
+                            } else {
+                                el.value = val;
+                            }
+                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                            el.dispatchEvent(new Event('change', { bubbles: true }));
+                            el.dispatchEvent(new Event('blur', { bubbles: true }));
+                        }
+
+                        btnFill.onclick = () => {
+                            const f = findLoginFields(document);
+                            if (f) {
+                                if (f.userInput) {
+                                    setNativeInputValue(f.userInput, first.username);
+                                }
+                                setNativeInputValue(f.passInput, first.password);
+                            }
+                            pill.remove();
+                        };
+                        const btnDismiss = document.createElement('button');
+                        btnDismiss.type = 'button';
+                        btnDismiss.textContent = '✕';
+                        btnDismiss.style.cssText = 'background:transparent; border:none; color:#9aa0ad; cursor:pointer; font-size:13px;';
+                        btnDismiss.onclick = () => pill.remove();
+                        pill.appendChild(btnFill);
+                        pill.appendChild(btnDismiss);
+                        document.body.appendChild(pill);
+                    };
+
+                    const triggerAutofillCheck = () => {
+                        if (findLoginFields(document)) {
+                            sendContentIpc('request_autofill', { url: location.href });
+                        }
+                    };
+                    if (document.readyState === 'loading') {
+                        document.addEventListener('DOMContentLoaded', triggerAutofillCheck);
+                    } else {
+                        setTimeout(triggerAutofillCheck, 300);
+                    }
+                }
             })();
         "#.replace("__SHORTCUT_TOKEN__", &shortcut_token);
 
@@ -1209,6 +1345,10 @@ impl BrowserWindow {
             id: Option<i64>,
             index: Option<usize>,
             token: Option<String>,
+            domain: Option<String>,
+            username: Option<String>,
+            password: Option<String>,
+            include_subdomains: Option<bool>,
         }
         let payload = serde_json::from_str::<ContentIpc>(msg).ok()?;
         let has_valid_token = payload.token.as_deref() == Some(secret_token);
@@ -1230,6 +1370,36 @@ impl BrowserWindow {
                     return None;
                 }
                 payload.id.map(BrowserEvent::DeleteBookmark)
+            }
+            "delete_credential" => {
+                if !is_internal || !has_valid_token {
+                    warn!("Security: rejected unauthorized delete_credential (is_internal: {}, has_token: {})", is_internal, has_valid_token);
+                    return None;
+                }
+                payload.id.map(BrowserEvent::DeleteCredential)
+            }
+            "save_credential" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthorized save_credential");
+                    return None;
+                }
+                let domain = payload.domain?;
+                let username = payload.username?;
+                let password = payload.password?;
+                Some(BrowserEvent::SaveCredential {
+                    domain,
+                    username,
+                    password,
+                    include_subdomains: payload.include_subdomains.unwrap_or(true),
+                })
+            }
+            "request_autofill" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated request_autofill IPC");
+                    return None;
+                }
+                let url = payload.url?;
+                Some(BrowserEvent::RequestAutofill { slot_id: 0, url })
             }
             "import_data" => {
                 if !is_internal || !has_valid_token {
@@ -1453,22 +1623,19 @@ impl BrowserWindow {
             BrowserEvent::Navigate(raw_url) => {
                 let resolved = Self::resolve_url(&raw_url);
                 info!("Navigating to: {}", resolved);
-                self.load_content_url(&resolved);
                 if let Some(tab) = self.tab_manager.active_tab_mut() {
-                    tab.url = resolved;
+                    tab.restoring_history = false;
+                    tab.url = resolved.clone();
                 }
+                self.load_content_url(&resolved);
                 self.sync_toolbar_state();
             }
             BrowserEvent::PageLoaded(url) => {
                 info!("Page loaded: {}", url);
                 let active_id = self.tab_manager.active_id();
                 if !self.dedicated_webviews.contains_key(&active_id) {
-                    let can_back = self.shared_content.webview.can_go_back().unwrap_or(false);
-                    let can_fwd = self.shared_content.webview.can_go_forward().unwrap_or(false);
                     if let Some(tab) = self.tab_manager.active_tab_mut() {
-                        tab.url = url.clone();
-                        tab.can_go_back = can_back;
-                        tab.can_go_forward = can_fwd;
+                        tab.record_navigation(&url);
                         if let Err(e) = self.storage.record_history(&url, &tab.title) {
                             warn!("Failed to record history for {}: {}", url, e);
                         }
@@ -1495,7 +1662,7 @@ impl BrowserWindow {
                     )
                 };
                 if let Some(tab) = self.tab_manager.tab_by_id_mut(tab_id) {
-                    tab.url = url.clone();
+                    tab.record_navigation(&url);
                     tab.can_go_back = can_back;
                     tab.can_go_forward = can_fwd;
                     if let Err(e) = self.storage.record_history(&url, &tab.title) {
@@ -1596,10 +1763,22 @@ impl BrowserWindow {
                 self.sync_toolbar_state();
             }
             BrowserEvent::GoBack => {
-                let _ = self.active_slot().webview.go_back();
+                let active_id = self.tab_manager.active_id();
+                if let Some(slot) = self.dedicated_webviews.get(&active_id) {
+                    let _ = slot.webview.go_back();
+                } else if let Some(target_url) = self.tab_manager.active_tab_mut().and_then(|t| t.step_back()) {
+                    Self::load_slot_url(&self.shared_content, &target_url);
+                    self.sync_toolbar_state();
+                }
             }
             BrowserEvent::GoForward => {
-                let _ = self.active_slot().webview.go_forward();
+                let active_id = self.tab_manager.active_id();
+                if let Some(slot) = self.dedicated_webviews.get(&active_id) {
+                    let _ = slot.webview.go_forward();
+                } else if let Some(target_url) = self.tab_manager.active_tab_mut().and_then(|t| t.step_forward()) {
+                    Self::load_slot_url(&self.shared_content, &target_url);
+                    self.sync_toolbar_state();
+                }
             }
             BrowserEvent::Reload => {
                 let _ = self.active_slot().webview.reload();
@@ -1808,6 +1987,13 @@ impl BrowserWindow {
                     });
                     menu.append(&item_downloads);
 
+                    let item_passwords = gtk::MenuItem::with_label(lang.passwords());
+                    let proxy_c = self.proxy.clone();
+                    item_passwords.connect_activate(move |_| {
+                        let _ = proxy_c.send_event(BrowserEvent::Navigate("golek://passwords".into()));
+                    });
+                    menu.append(&item_passwords);
+
                     menu.append(&gtk::SeparatorMenuItem::new());
 
                     let item_import = gtk::MenuItem::with_label(lang.import_data());
@@ -1911,6 +2097,7 @@ impl BrowserWindow {
                     let _ = menu.append(&MenuItem::with_id("history", lang.history(), true, None));
                     let _ = menu.append(&MenuItem::with_id("bookmarks", lang.bookmarks(), true, None));
                     let _ = menu.append(&MenuItem::with_id("downloads", lang.downloads(), true, None));
+                    let _ = menu.append(&MenuItem::with_id("passwords", lang.passwords(), true, None));
                     let _ = menu.append(&PredefinedMenuItem::separator());
                     let _ = menu.append(&MenuItem::with_id("import", lang.import_data(), true, None));
                     let _ = menu.append(&MenuItem::with_id("google_login", lang.google_login(), true, None));
@@ -2284,6 +2471,86 @@ impl BrowserWindow {
                 if let Some(new_id) = self.tab_manager.reopen_closed_tab() {
                     self.activate_tab_view(new_id);
                     self.sync_toolbar_state();
+                }
+            }
+            BrowserEvent::SaveCredential {
+                domain,
+                username,
+                password,
+                include_subdomains,
+            } => {
+                if self.config.incognito {
+                    info!("Incognito mode: skipped saving credential for {}", domain);
+                    return;
+                }
+                let active_url = self
+                    .tab_manager
+                    .active_tab()
+                    .map(|t| t.url.clone())
+                    .unwrap_or_default();
+                let is_internal_page = Self::is_internal_url(&active_url);
+                let active_host = StorageEngine::normalize_credential_domain(&active_url);
+                let req_domain = StorageEngine::normalize_credential_domain(&domain);
+                let host_matches = is_internal_page
+                    || (!active_host.is_empty()
+                        && !req_domain.is_empty()
+                        && (active_host == req_domain
+                            || active_host.ends_with(&format!(".{}", req_domain))));
+                if !host_matches {
+                    warn!(
+                        "Security: rejected save_credential for '{}' from active host '{}'",
+                        req_domain, active_host
+                    );
+                    return;
+                }
+                if let Err(e) =
+                    self.storage
+                        .save_credential(&req_domain, &username, &password, include_subdomains)
+                {
+                    warn!("Failed to save credential for {}: {}", req_domain, e);
+                } else {
+                    info!(
+                        "Saved credential for '{}' (subdomains: {})",
+                        req_domain, include_subdomains
+                    );
+                }
+            }
+            BrowserEvent::DeleteCredential(id) => {
+                if let Err(e) = self.storage.delete_credential(id) {
+                    warn!("Failed to delete credential id {}: {}", id, e);
+                }
+            }
+            BrowserEvent::RequestAutofill { slot_id: _, url } => {
+                let active_url = self
+                    .tab_manager
+                    .active_tab()
+                    .map(|t| t.url.clone())
+                    .unwrap_or_default();
+                let active_host = StorageEngine::normalize_credential_domain(&active_url);
+                let req_host = StorageEngine::normalize_credential_domain(&url);
+                if active_host.is_empty() || active_host != req_host {
+                    return;
+                }
+                if let Ok(matches) = self.storage.find_credentials_for_host(&req_host) {
+                    if !matches.is_empty() {
+                        let json_creds: Vec<serde_json::Value> = matches
+                            .into_iter()
+                            .map(|c| {
+                                serde_json::json!({
+                                    "domain": c.domain,
+                                    "username": c.username,
+                                    "password": c.password,
+                                })
+                            })
+                            .collect();
+                        if let Ok(arr_json) = serde_json::to_string(&json_creds) {
+                            let script = format!(
+                                "if (window.__golekOfferAutofill) {{ window.__golekOfferAutofill({}); }}",
+                                arr_json
+                            );
+                            let _ = self.active_slot().webview.evaluate_script(&script);
+                        }
+                    }
                 }
             }
             BrowserEvent::OpenTabBarContextMenu(_coords) => {
@@ -2733,6 +3000,56 @@ mod tests {
         assert_eq!(BrowserWindow::extract_internal_page("https://golek.localhost/"), "newtab");
         assert_eq!(BrowserWindow::normalize_internal_url("http://golek.localhost/bookmarks"), "golek://bookmarks");
         assert_eq!(BrowserWindow::normalize_internal_url("https://example.com"), "https://example.com");
+    }
+
+    #[test]
+    fn test_ipc_credential_privilege_separation() {
+        let secret_token = "secret_admin_tok";
+        let shortcut_token = "shortcut_tok";
+
+        // delete_credential MUST be rejected from external origins even with token
+        let del_ext = format!(r#"{{"action":"delete_credential","id":1,"token":"{}"}}"#, secret_token);
+        assert!(BrowserWindow::authorize_and_parse_content_ipc(&del_ext, false, secret_token).is_none());
+
+        // delete_credential MUST be rejected with shortcut_token even if is_internal=true
+        let del_shortcut = format!(r#"{{"action":"delete_credential","id":1,"token":"{}"}}"#, shortcut_token);
+        assert!(BrowserWindow::authorize_and_parse_content_ipc_with_tokens(
+            &del_shortcut,
+            true,
+            secret_token,
+            Some(shortcut_token)
+        )
+        .is_none());
+
+        // delete_credential allowed from internal page with secret_token
+        assert!(matches!(
+            BrowserWindow::authorize_and_parse_content_ipc(&del_ext, true, secret_token),
+            Some(BrowserEvent::DeleteCredential(1))
+        ));
+
+        // save_credential requires valid token
+        let save_no_tok = r#"{"action":"save_credential","domain":"example.com","username":"u","password":"p"}"#;
+        assert!(BrowserWindow::authorize_and_parse_content_ipc_with_tokens(
+            save_no_tok,
+            false,
+            secret_token,
+            Some(shortcut_token)
+        )
+        .is_none());
+
+        let save_ok = format!(
+            r#"{{"action":"save_credential","domain":"example.com","username":"u","password":"p","include_subdomains":true,"token":"{}"}}"#,
+            shortcut_token
+        );
+        assert!(matches!(
+            BrowserWindow::authorize_and_parse_content_ipc_with_tokens(
+                &save_ok,
+                false,
+                secret_token,
+                Some(shortcut_token)
+            ),
+            Some(BrowserEvent::SaveCredential { include_subdomains: true, .. })
+        ));
     }
 
     #[test]

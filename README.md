@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="https://mubar3.github.io/golek/"><img alt="Website" src="https://img.shields.io/badge/website-GitHub%20Pages-00d2ff?logo=githubpages&logoColor=white"></a>
-  <a href="https://github.com/mubar3/golek/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.0-00d2ff?logo=github&logoColor=white"></a>
-  <a href="https://github.com/mubar3/golek/actions/workflows/rust.yml"><img alt="Rust CI" src="https://github.com/mubar3/golek/actions/workflows/rust.yml/badge.svg"></a>
+  <a href="https://mubar3.github.io/golek-browser/"><img alt="Website" src="https://img.shields.io/badge/website-GitHub%20Pages-00d2ff?logo=githubpages&logoColor=white"></a>
+  <a href="https://github.com/mubar3/golek-browser/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.1.0-00d2ff?logo=github&logoColor=white"></a>
+  <a href="https://github.com/mubar3/golek-browser/actions/workflows/rust.yml"><img alt="Rust CI" src="https://github.com/mubar3/golek-browser/actions/workflows/rust.yml/badge.svg"></a>
   <img alt="Tests" src="https://img.shields.io/badge/tests-49%20passing-10b981">
   <img alt="Built with Rust 2021" src="https://img.shields.io/badge/built%20with-Rust%202021-f97316?logo=rust&logoColor=white">
   <img alt="Engine" src="https://img.shields.io/badge/engine-WebKitGTK%20%2B%20Tao-6366f1">
@@ -22,8 +22,8 @@
 </p>
 
 <p align="center">
-  <a href="https://mubar3.github.io/golek/"><b>🌐 Kunjungi Situs Resmi GitHub Pages</b></a> &bull;
-  <a href="https://github.com/mubar3/golek/releases"><b>📦 Unduh Rilis (Releases)</b></a>
+  <a href="https://mubar3.github.io/golek-browser/"><b>🌐 Kunjungi Situs Resmi GitHub Pages</b></a> &bull;
+  <a href="https://github.com/mubar3/golek-browser/releases"><b>📦 Unduh Rilis (Releases)</b></a>
 </p>
 
 > **Pemberitahuan Lisensi & Modifikasi (GPL-3.0-or-later):** **Golek Browser** adalah fork yang dimodifikasi dari Valorex karya Tarek ([@seotarek](https://github.com/seotarek)), dimodifikasi dan dikembangkan oleh **mubar3** (2026).

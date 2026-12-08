@@ -1,0 +1,22 @@
+{
+  "name": "Golek Browser",
+  "short_name": "Golek",
+  "description": "Ultra-fast, lightweight, memory-safe, privacy-first native desktop web browser engineered in Rust for Linux and Windows.",
+  "start_url": "/golek-browser/",
+  "scope": "/golek-browser/",
+  "display": "standalone",
+  "background_color": "#0a0b0e",
+  "theme_color": "#0a0b0e",
+  "icons": [
+    {
+      "src": "assets/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "assets/golek.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

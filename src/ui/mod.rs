@@ -497,6 +497,11 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
       <span id="shield-count">0</span>
     </button>
 
+    <!-- Bookmarks Manager Button -->
+    <button class="icon-btn" id="bookmarks-btn" title="Bookmarks (Ctrl+B)" style="color:#fbbf24;">
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z"/></svg>
+    </button>
+
     <!-- Gemini AI Assistant Button -->
     <button class="icon-btn ai-btn" id="gemini-btn" title="Gemini AI Copilot">
       <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4z"/></svg>
@@ -530,6 +535,7 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
       home: 'Open Home Page',
       placeholder: 'Search with Google or enter web address...',
       bookmark: 'Bookmark this tab',
+      bookmarksMgr: 'Bookmarks (Ctrl+B)',
       shield: 'Golek Privacy Shield',
       gemini: 'Gemini AI Copilot',
       profile: 'Google Account & Gmail',
@@ -551,6 +557,7 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
       home: 'Buka Halaman Utama',
       placeholder: 'Cari dengan Google atau masukkan alamat web...',
       bookmark: 'Simpan ke Markah',
+      bookmarksMgr: 'Daftar Markah (Ctrl+B)',
       shield: 'Perlindungan Privasi Golek Shield',
       gemini: 'Asisten AI Gemini',
       profile: 'Akun Google & Gmail',
@@ -572,6 +579,7 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
       home: 'Bukak Kaca Utama',
       placeholder: 'Goleki nganggo Google utawa lebokake alamat web...',
       bookmark: 'Simpen menyang Tetenger',
+      bookmarksMgr: 'Daftar Tetenger (Ctrl+B)',
       shield: 'Pangayoman Privasi Golek Shield',
       gemini: 'Asisten AI Gemini',
       profile: 'Akun Google & Gmail',
@@ -752,6 +760,7 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
 
   // Native Menus & Services
   document.getElementById('shield-btn').onclick = () => post({ action: 'open_shield_menu' });
+  document.getElementById('bookmarks-btn').onclick = () => post({ action: 'navigate', url: 'golek://bookmarks' });
   document.getElementById('gemini-btn').onclick = () => post({ action: 'open_gemini' });
   document.getElementById('profile-btn').onclick = () => post({ action: 'google_login' });
   document.getElementById('menu-btn').onclick = () => post({ action: 'open_menu' });
@@ -867,6 +876,8 @@ pub const CHROME_HTML: &str = r#"<!DOCTYPE html>
       if (addressInput) addressInput.placeholder = dict.placeholder;
       const bookmarkBtn = document.getElementById('bookmark-btn');
       if (bookmarkBtn) bookmarkBtn.title = dict.bookmark;
+      const bookmarksBtn = document.getElementById('bookmarks-btn');
+      if (bookmarksBtn) bookmarksBtn.title = dict.bookmarksMgr;
       const shieldBtn = document.getElementById('shield-btn');
       if (shieldBtn) shieldBtn.title = dict.shield;
       const geminiBtn = document.getElementById('gemini-btn');

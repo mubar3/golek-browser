@@ -67,6 +67,7 @@ pub struct BrowserWindow {
     pub shortcut_token: Arc<String>,
     pub shortcuts_script: String,
     pub web_context: wry::WebContext,
+    pub pending_credential_prompt: Option<(String, String, String)>,
 }
 
 impl BrowserWindow {
@@ -299,6 +300,82 @@ impl BrowserWindow {
                 tab.restoring_history = true;
                 let tab_url = tab.url.clone();
                 Self::load_slot_url(&self.shared_content, &tab_url);
+            }
+        }
+    }
+
+    fn render_pending_credential_prompt_on_slot(
+        &self,
+        slot: &ContentSlot,
+        domain: &str,
+        username: &str,
+        password: &str,
+    ) {
+        let Ok(d_json) = serde_json::to_string(domain) else { return };
+        let Ok(u_json) = serde_json::to_string(username) else { return };
+        let Ok(p_json) = serde_json::to_string(password) else { return };
+        let script = format!(
+            "if (window.__golekRenderSavePrompt) {{ window.__golekRenderSavePrompt({}, {}, {}); }}",
+            d_json, u_json, p_json
+        );
+        let _ = slot.webview.evaluate_script(&script);
+    }
+
+    fn reapply_pending_credential_prompt(&self, loaded_url: &str, dedicated_tab_id: Option<usize>) {
+        let Some((ref domain, ref username, ref password)) = self.pending_credential_prompt else {
+            return;
+        };
+        let loaded_host = StorageEngine::normalize_credential_domain(loaded_url);
+        if loaded_host.is_empty()
+            || (loaded_host != *domain && !loaded_host.ends_with(&format!(".{}", domain)))
+        {
+            return;
+        }
+        let slot = match dedicated_tab_id {
+            Some(tid) => self.slot_for_tab(tid),
+            None => &self.shared_content,
+        };
+        self.render_pending_credential_prompt_on_slot(slot, domain, username, password);
+    }
+
+    fn offer_autofill_for_slot(&self, slot: &ContentSlot, url: &str) {
+        if Self::is_internal_url(url) {
+            return;
+        }
+        let req_host = StorageEngine::normalize_credential_domain(url);
+        if req_host.is_empty() {
+            return;
+        }
+        let slot_url = slot.active_url.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let tab_url = self
+            .tab_manager
+            .active_tab()
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let slot_host = StorageEngine::normalize_credential_domain(&slot_url);
+        let tab_host = StorageEngine::normalize_credential_domain(&tab_url);
+        if req_host != slot_host && req_host != tab_host {
+            return;
+        }
+        if let Ok(matches) = self.storage.find_credentials_for_host(&req_host) {
+            if !matches.is_empty() {
+                let json_creds: Vec<serde_json::Value> = matches
+                    .into_iter()
+                    .map(|c| {
+                        serde_json::json!({
+                            "domain": c.domain,
+                            "username": c.username,
+                            "password": c.password,
+                        })
+                    })
+                    .collect();
+                if let Ok(arr_json) = serde_json::to_string(&json_creds) {
+                    let script = format!(
+                        "if (window.__golekOfferAutofill) {{ window.__golekOfferAutofill({}); }}",
+                        arr_json
+                    );
+                    let _ = slot.webview.evaluate_script(&script);
+                }
             }
         }
     }
@@ -1091,20 +1168,31 @@ impl BrowserWindow {
                 if (location.protocol === 'http:' || location.protocol === 'https:') {
                     function findLoginFields(root) {
                         const scope = root || document;
-                        const passInput = scope.querySelector('input[type="password"]');
+                        const passInput = scope.querySelector('input[type="password"], input[autocomplete="current-password"], input[name*="pin" i]');
                         if (!passInput) return null;
                         const form = passInput.form || scope;
                         const candidates = Array.from(form.querySelectorAll('input[type="email"], input[type="text"], input[name*="user" i], input[name*="login" i], input[name*="email" i], input[autocomplete="username"]'));
-                        const userInput = candidates.find(el => el !== passInput && el.offsetParent !== null) || candidates[0] || null;
+                        const userInput = candidates.find(el => el !== passInput && el.offsetParent !== null) || candidates.find(el => el !== passInput) || null;
                         return { userInput, passInput };
                     }
 
                     function showSavePrompt(host, username, password) {
+                        if (!nativeIpcPost) return;
+                        const obj = _create(null);
+                        obj.action = 'offer_save_credential';
+                        obj.token = _ipcToken;
+                        obj.domain = host;
+                        obj.username = username;
+                        obj.password = password;
+                        nativeIpcPost(_stringify(obj));
+                    }
+
+                    window.__golekRenderSavePrompt = function(host, username, password) {
                         let bar = document.getElementById('golek-cred-save-bar');
                         if (bar) bar.remove();
                         bar = document.createElement('div');
                         bar.id = 'golek-cred-save-bar';
-                        bar.style.cssText = 'position:fixed; top:12px; right:12px; z-index:2147483647; background:#18191f; border:1px solid #00d2ff; color:#f0f2f5; border-radius:10px; padding:10px 14px; font-family:system-ui,sans-serif; font-size:12px; box-shadow:0 10px 28px rgba(0,0,0,0.65); display:flex; align-items:center; gap:8px; max-width:440px;';
+                        bar.style.cssText = 'position:fixed; top:12px; right:12px; z-index:2147483647; background:#18191f; border:1px solid #00d2ff; color:#f0f2f5; border-radius:10px; padding:10px 14px; font-family:system-ui,sans-serif; font-size:12px; box-shadow:0 10px 28px rgba(0,0,0,0.65); display:flex; align-items:center; gap:8px; max-width:460px;';
                         const label = document.createElement('span');
                         label.textContent = 'Save login for ' + host + '?';
                         label.style.fontWeight = '600';
@@ -1138,23 +1226,37 @@ impl BrowserWindow {
                         }
                         btnExact.onclick = () => sendSave(false);
                         btnSub.onclick = () => sendSave(true);
-                        btnClose.onclick = () => bar.remove();
+                        btnClose.onclick = () => {
+                            sendContentIpc('dismiss_save_credential');
+                            bar.remove();
+                        };
 
                         bar.appendChild(label);
                         bar.appendChild(btnExact);
                         bar.appendChild(btnSub);
                         bar.appendChild(btnClose);
-                        document.body.appendChild(bar);
-                        setTimeout(() => { if (bar.parentNode) bar.remove(); }, 15000);
-                    }
+                        if (document.body) {
+                            document.body.appendChild(bar);
+                        }
+                    };
 
                     document.addEventListener('submit', function(e) {
                         if (!e.isTrusted) return;
                         const fields = findLoginFields(e.target);
                         if (!fields || !fields.passInput.value) return;
                         const username = fields.userInput ? fields.userInput.value.trim() : '';
-                        if (!username) return;
                         showSavePrompt(location.hostname, username, fields.passInput.value);
+                    }, true);
+
+                    document.addEventListener('keydown', function(e) {
+                        if (!e.isTrusted || e.key !== 'Enter') return;
+                        const target = e.target;
+                        if (!target || target.tagName !== 'INPUT') return;
+                        const isSecret = target.type === 'password' || /pin/i.test(target.name || '');
+                        if (!isSecret || !target.value) return;
+                        const fields = findLoginFields(target.form || document);
+                        const username = (fields && fields.userInput) ? fields.userInput.value.trim() : '';
+                        showSavePrompt(location.hostname, username, target.value);
                     }, true);
 
                     window.__golekOfferAutofill = function(creds) {
@@ -1167,9 +1269,10 @@ impl BrowserWindow {
                         pill.id = 'golek-autofill-pill';
                         pill.style.cssText = 'position:fixed; bottom:16px; right:16px; z-index:2147483647; background:#18191f; border:1px solid #00d2ff; color:#f0f2f5; border-radius:10px; padding:8px 12px; font-family:system-ui,sans-serif; font-size:12px; box-shadow:0 8px 24px rgba(0,0,0,0.6); display:flex; align-items:center; gap:8px;';
                         const first = creds[0];
+                        const displayUser = first.username ? first.username : 'Password / PIN';
                         const btnFill = document.createElement('button');
                         btnFill.type = 'button';
-                        btnFill.textContent = 'Fill ' + first.username + ' (' + first.domain + ')';
+                        btnFill.textContent = 'Fill ' + displayUser + ' (' + first.domain + ')';
                         btnFill.style.cssText = 'background:#00d2ff; border:none; color:#050810; padding:4px 10px; border-radius:6px; cursor:pointer; font-size:11px; font-weight:700;';
                         function setNativeInputValue(el, val) {
                             if (!el) return;
@@ -1188,7 +1291,7 @@ impl BrowserWindow {
                         btnFill.onclick = () => {
                             const f = findLoginFields(document);
                             if (f) {
-                                if (f.userInput) {
+                                if (f.userInput && first.username) {
                                     setNativeInputValue(f.userInput, first.username);
                                 }
                                 setNativeInputValue(f.passInput, first.password);
@@ -1205,15 +1308,39 @@ impl BrowserWindow {
                         document.body.appendChild(pill);
                     };
 
-                    const triggerAutofillCheck = () => {
+                    let autofillRequestedForUrl = '';
+                    const triggerAutofillCheck = (force) => {
+                        if (!force && autofillRequestedForUrl === location.href) return false;
                         if (findLoginFields(document)) {
+                            autofillRequestedForUrl = location.href;
                             sendContentIpc('request_autofill', { url: location.href });
+                            return true;
                         }
+                        return false;
                     };
+                    const startFormObserver = () => {
+                        triggerAutofillCheck(false);
+                        if (typeof MutationObserver === 'undefined' || !document.documentElement) return;
+                        const obs = new MutationObserver(() => {
+                            if (!document.getElementById('golek-autofill-pill')) {
+                                triggerAutofillCheck(false);
+                            }
+                        });
+                        obs.observe(document.documentElement, { childList: true, subtree: true });
+                    };
+                    document.addEventListener('focusin', (e) => {
+                        const target = e.target;
+                        if (!target || target.tagName !== 'INPUT') return;
+                        if (target.type === 'password' || /pin|user|login|email/i.test(target.name || '') || target.autocomplete === 'current-password') {
+                            if (!document.getElementById('golek-autofill-pill')) {
+                                triggerAutofillCheck(true);
+                            }
+                        }
+                    }, true);
                     if (document.readyState === 'loading') {
-                        document.addEventListener('DOMContentLoaded', triggerAutofillCheck);
+                        document.addEventListener('DOMContentLoaded', startFormObserver);
                     } else {
-                        setTimeout(triggerAutofillCheck, 300);
+                        setTimeout(startFormObserver, 150);
                     }
                 }
             })();
@@ -1316,6 +1443,7 @@ impl BrowserWindow {
             shortcut_token,
             shortcuts_script,
             web_context,
+            pending_credential_prompt: None,
         };
 
         instance.sync_toolbar_state();
@@ -1400,6 +1528,26 @@ impl BrowserWindow {
                 }
                 let url = payload.url?;
                 Some(BrowserEvent::RequestAutofill { slot_id: 0, url })
+            }
+            "offer_save_credential" => {
+                if !has_tier3_token {
+                    warn!("Security: rejected unauthenticated offer_save_credential IPC");
+                    return None;
+                }
+                let domain = payload.domain?;
+                let username = payload.username.unwrap_or_default();
+                let password = payload.password?;
+                Some(BrowserEvent::OfferSaveCredential {
+                    domain,
+                    username,
+                    password,
+                })
+            }
+            "dismiss_save_credential" => {
+                if !has_tier3_token {
+                    return None;
+                }
+                Some(BrowserEvent::DismissSaveCredential)
             }
             "import_data" => {
                 if !is_internal || !has_valid_token {
@@ -1650,6 +1798,8 @@ impl BrowserWindow {
                     let _ = self.shared_content.webview.evaluate_script(&script);
                 }
 
+                self.reapply_pending_credential_prompt(&url, None);
+                self.offer_autofill_for_slot(&self.shared_content, &url);
                 self.sync_toolbar_state();
             }
             BrowserEvent::TabPageLoaded(tab_id, url) => {
@@ -1678,6 +1828,8 @@ impl BrowserWindow {
                     let _ = self.slot_for_tab(tab_id).webview.evaluate_script(&script);
                 }
 
+                self.reapply_pending_credential_prompt(&url, Some(tab_id));
+                self.offer_autofill_for_slot(self.slot_for_tab(tab_id), &url);
                 self.sync_toolbar_state();
             }
             BrowserEvent::TitleChanged(title) => {
@@ -2479,6 +2631,7 @@ impl BrowserWindow {
                 password,
                 include_subdomains,
             } => {
+                self.pending_credential_prompt = None;
                 if self.config.incognito {
                     info!("Incognito mode: skipped saving credential for {}", domain);
                     return;
@@ -2521,37 +2674,39 @@ impl BrowserWindow {
                 }
             }
             BrowserEvent::RequestAutofill { slot_id: _, url } => {
-                let active_url = self
-                    .tab_manager
-                    .active_tab()
-                    .map(|t| t.url.clone())
-                    .unwrap_or_default();
-                let active_host = StorageEngine::normalize_credential_domain(&active_url);
-                let req_host = StorageEngine::normalize_credential_domain(&url);
-                if active_host.is_empty() || active_host != req_host {
+                self.offer_autofill_for_slot(self.active_slot(), &url);
+            }
+            BrowserEvent::OfferSaveCredential {
+                domain,
+                username,
+                password,
+            } => {
+                if self.config.incognito || password.is_empty() {
                     return;
                 }
-                if let Ok(matches) = self.storage.find_credentials_for_host(&req_host) {
-                    if !matches.is_empty() {
-                        let json_creds: Vec<serde_json::Value> = matches
-                            .into_iter()
-                            .map(|c| {
-                                serde_json::json!({
-                                    "domain": c.domain,
-                                    "username": c.username,
-                                    "password": c.password,
-                                })
-                            })
-                            .collect();
-                        if let Ok(arr_json) = serde_json::to_string(&json_creds) {
-                            let script = format!(
-                                "if (window.__golekOfferAutofill) {{ window.__golekOfferAutofill({}); }}",
-                                arr_json
-                            );
-                            let _ = self.active_slot().webview.evaluate_script(&script);
-                        }
+                let req_domain = StorageEngine::normalize_credential_domain(&domain);
+                if req_domain.is_empty() {
+                    return;
+                }
+                if let Ok(existing) = self.storage.find_credentials_for_host(&req_domain) {
+                    if existing
+                        .iter()
+                        .any(|c| c.username == username.trim() && c.password == password)
+                    {
+                        return;
                     }
                 }
+                self.pending_credential_prompt =
+                    Some((req_domain.clone(), username.clone(), password.clone()));
+                self.render_pending_credential_prompt_on_slot(
+                    self.active_slot(),
+                    &req_domain,
+                    &username,
+                    &password,
+                );
+            }
+            BrowserEvent::DismissSaveCredential => {
+                self.pending_credential_prompt = None;
             }
             BrowserEvent::OpenTabBarContextMenu(_coords) => {
                 #[cfg(target_os = "linux")]

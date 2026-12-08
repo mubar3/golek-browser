@@ -60,4 +60,10 @@ pub enum BrowserEvent {
         slot_id: usize,
         url: String,
     },
+    OfferSaveCredential {
+        domain: String,
+        username: String,
+        password: String,
+    },
+    DismissSaveCredential,
 }

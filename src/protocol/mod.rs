@@ -1887,7 +1887,11 @@ impl InternalPages {
         let mut list_html = String::new();
         for item in entries {
             let safe_domain = escape_html(&item.domain);
-            let safe_user = escape_html(&item.username);
+            let safe_user = if item.username.trim().is_empty() {
+                "(Password / PIN only)".to_string()
+            } else {
+                escape_html(&item.username)
+            };
             let safe_pass = escape_html(&item.password);
             let badge_text = if item.include_subdomains {
                 sub_badge_on
@@ -2058,7 +2062,7 @@ impl InternalPages {
   <form class="add-card" id="add-cred-form">
     <div class="form-row">
       <input type="text" class="input-field" id="cred-domain" placeholder="{domain_ph}" required>
-      <input type="text" class="input-field" id="cred-user" placeholder="{user_ph}" required>
+      <input type="text" class="input-field" id="cred-user" placeholder="{user_ph}">
       <input type="password" class="input-field" id="cred-pass" placeholder="{pass_ph}" required>
     </div>
     <div class="form-actions">
@@ -2094,7 +2098,7 @@ impl InternalPages {
       const username = document.getElementById('cred-user').value.trim();
       const password = document.getElementById('cred-pass').value;
       const include_subdomains = document.getElementById('cred-subdomains').checked;
-      if (!domain || !username || !password) return;
+      if (!domain || !password) return;
       sendIpc('save_credential', {{ domain, username, password, include_subdomains }});
       setTimeout(() => location.reload(), 250);
     }});

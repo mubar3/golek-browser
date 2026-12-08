@@ -568,8 +568,8 @@ impl StorageEngine {
         include_subdomains: bool,
     ) -> Result<i64, Box<dyn std::error::Error>> {
         let domain = Self::normalize_credential_domain(domain_or_url);
-        if domain.is_empty() || username.trim().is_empty() || password.is_empty() {
-            return Err("Domain, username, and password must not be empty".into());
+        if domain.is_empty() || password.is_empty() {
+            return Err("Domain and password must not be empty".into());
         }
         let encrypted_password = encrypt_credential_password(password)?;
         let now = Utc::now().to_rfc3339();
@@ -847,5 +847,15 @@ mod tests {
         assert_ne!(c1, c2);
         assert_eq!(decrypt_credential_password(&c1), secret);
         assert_eq!(decrypt_credential_password(&c2), secret);
+
+        // Verify PIN / password-only credential (empty username) is allowed
+        let pin_id = storage
+            .save_credential("pin.example.com", "", "482910", false)
+            .unwrap();
+        assert!(pin_id > 0);
+        let pin_creds = storage.find_credentials_for_host("pin.example.com").unwrap();
+        assert_eq!(pin_creds.len(), 1);
+        assert_eq!(pin_creds[0].username, "");
+        assert_eq!(pin_creds[0].password, "482910");
     }
 }

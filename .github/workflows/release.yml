@@ -106,10 +106,11 @@ jobs:
             rm -rf "${BUNDLE_DIR}"
           )
 
-          APPIMAGE_EXTRACT_AND_RUN=1 cargo packager --release --target ${{ matrix.target }} --formats deb,appimage --out-dir dist
+          cargo packager --release --target ${{ matrix.target }} --formats deb --out-dir dist
 
           (
             cd dist
+            rm -f SHA256SUMS-linux-x86_64.txt
             sha256sum * > "SHA256SUMS-linux-x86_64.txt"
           )
 

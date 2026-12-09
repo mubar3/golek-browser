@@ -47,3 +47,4 @@ strip = true
 [package.metadata.packager]
 product-name = "Golek"
 identifier = "com.mubar3.golek"
+icons = ["assets/golek.png", "assets/golek.ico"]

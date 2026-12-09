@@ -106,7 +106,7 @@ jobs:
             rm -rf "${BUNDLE_DIR}"
           )
 
-          cargo packager --release --target ${{ matrix.target }} --formats deb,appimage --out-dir dist
+          APPIMAGE_EXTRACT_AND_RUN=1 cargo packager --release --target ${{ matrix.target }} --formats deb,appimage --out-dir dist
 
           (
             cd dist
@@ -132,10 +132,11 @@ jobs:
 
           cargo packager --release --target ${{ matrix.target }} --formats nsis,wix --out-dir dist
 
-          Get-ChildItem "dist\*" -File | ForEach-Object {
+          $sums = Get-ChildItem "dist\*" -File | Where-Object { $_.Name -notlike "SHA256SUMS*" } | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"
-          } | Out-File -Encoding ascii "dist\SHA256SUMS-windows-x86_64.txt"
+          }
+          $sums | Out-File -Encoding ascii "dist\SHA256SUMS-windows-x86_64.txt"
 
       - name: Ensure GitHub Release Exists & Upload Artifacts
         shell: bash

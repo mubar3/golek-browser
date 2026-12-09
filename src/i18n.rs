@@ -66,6 +66,14 @@ impl Language {
         }
     }
 
+    pub fn open_link_in_new_tab(&self) -> &'static str {
+        match self {
+            Language::English => "Open link in new tab",
+            Language::Indonesian => "Buka tautan di tab baru",
+            Language::Javanese => "Bukak tautan ing tab anyar",
+        }
+    }
+
     pub fn close_tab(&self) -> &'static str {
         match self {
             Language::English => "Close Tab",
@@ -301,18 +309,21 @@ mod tests {
         assert!(!lang_en.is_rtl());
         assert_eq!(lang_en.direction(), "ltr");
         assert_eq!(lang_en.new_tab(), "New Tab");
+        assert_eq!(lang_en.open_link_in_new_tab(), "Open link in new tab");
 
         let lang_id = Language::from_code("id");
         assert_eq!(lang_id, Language::Indonesian);
         assert!(!lang_id.is_rtl());
         assert_eq!(lang_id.direction(), "ltr");
         assert_eq!(lang_id.new_tab(), "Tab Baru");
+        assert_eq!(lang_id.open_link_in_new_tab(), "Buka tautan di tab baru");
 
         let lang_jv = Language::from_code("jv");
         assert_eq!(lang_jv, Language::Javanese);
         assert!(!lang_jv.is_rtl());
         assert_eq!(lang_jv.direction(), "ltr");
         assert_eq!(lang_jv.new_tab(), "Tab Anyar");
+        assert_eq!(lang_jv.open_link_in_new_tab(), "Bukak tautan ing tab anyar");
 
         // Legacy or unknown language codes safely fallback to English LTR
         let lang_legacy = Language::from_code("ar");

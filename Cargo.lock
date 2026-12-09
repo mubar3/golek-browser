@@ -1144,6 +1144,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "webview2-com",
+ "windows-core",
  "winresource",
  "wry",
 ]

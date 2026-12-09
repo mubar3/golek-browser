@@ -31,6 +31,8 @@ gtk = { version = "0.18", features = ["v3_24"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 muda = "0.17"
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [build-dependencies]
 winresource = "0.1"

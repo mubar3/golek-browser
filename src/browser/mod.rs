@@ -28,6 +28,18 @@ use wry::WebViewBuilderExtUnix;
 use muda::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 #[cfg(target_os = "windows")]
 use tao::platform::windows::WindowExtWindows;
+#[cfg(target_os = "windows")]
+use webview2_com::{
+    take_pwstr, ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
+    Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, ICoreWebView2, ICoreWebView2_11,
+        ICoreWebView2_2, ICoreWebView2ContextMenuItem, ICoreWebView2Environment9,
+    },
+};
+#[cfg(target_os = "windows")]
+use windows_core::{Interface, BOOL, PCWSTR, PWSTR};
+#[cfg(target_os = "windows")]
+use wry::WebViewExtWindows;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -185,6 +197,36 @@ impl BrowserWindow {
                 }
                 true
             }
+        }
+    }
+
+    pub fn resolve_new_tab_request(
+        target_url: &str,
+        current_url: &str,
+        shield: &Arc<Mutex<ShieldEngine>>,
+    ) -> Option<String> {
+        let trimmed = target_url.trim();
+        if Self::is_internal_url(current_url) && Self::is_internal_url(trimmed) {
+            return Some(Self::normalize_internal_url(trimmed));
+        }
+        if !Self::is_allowed_external_url(trimmed) {
+            warn!(
+                "Security: blocked unauthorized new-tab request to {} from {}",
+                target_url, current_url
+            );
+            return None;
+        }
+        let source_url = if current_url.is_empty() {
+            trimmed
+        } else {
+            current_url
+        };
+        let mut s = shield.lock().unwrap_or_else(|e| e.into_inner());
+        if s.should_block(trimmed, source_url, "document") {
+            warn!("Golek Shield blocked new-tab navigation to: {}", trimmed);
+            None
+        } else {
+            Some(trimmed.to_string())
         }
     }
 
@@ -602,6 +644,17 @@ impl BrowserWindow {
             let _ = proxy_dl_comp.send_event(BrowserEvent::DownloadCompleted(url, path, success));
         };
 
+        let proxy_new_win = proxy.clone();
+        let shield_for_new_win = shield.clone();
+        let active_url_new_win = active_url.clone();
+        let on_new_window = move |url: String, _features: wry::NewWindowFeatures| -> wry::NewWindowResponse {
+            let current_url = active_url_new_win.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(target_url) = Self::resolve_new_tab_request(&url, &current_url, &shield_for_new_win) {
+                let _ = proxy_new_win.send_event(BrowserEvent::NewTab(target_url));
+            }
+            wry::NewWindowResponse::Deny
+        };
+
         let blocked_counter = shield.lock().unwrap_or_else(|e| e.into_inner()).blocked_counter();
         let storage_for_protocol = storage.clone();
         let proxy_content_ipc = proxy.clone();
@@ -629,6 +682,7 @@ impl BrowserWindow {
             .with_on_page_load_handler(on_page_load)
             .with_document_title_changed_handler(on_title)
             .with_navigation_handler(on_navigate)
+            .with_new_window_req_handler(on_new_window)
             .with_download_started_handler(on_dl_start)
             .with_download_completed_handler(on_dl_comp)
             .with_custom_protocol("golek".into(), move |_id, req| {
@@ -707,12 +761,116 @@ impl BrowserWindow {
                 .with_bounds(content_bounds)
                 .with_visible(visible)
                 .build_as_child(window)?;
+            #[cfg(target_os = "windows")]
+            Self::install_windows_context_menu_new_tab(
+                &webview,
+                proxy.clone(),
+                shield.clone(),
+                active_url.clone(),
+                shared_lang.clone(),
+            );
             Ok(ContentSlot {
                 webview,
                 active_url,
                 pending_browser_nav,
                 owner_tab_id: owner_tab,
             })
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn install_windows_context_menu_new_tab(
+        webview: &WebView,
+        proxy: EventLoopProxy<BrowserEvent>,
+        shield: Arc<Mutex<ShieldEngine>>,
+        active_url: Arc<Mutex<String>>,
+        shared_lang: Arc<Mutex<crate::i18n::Language>>,
+    ) {
+        let core_webview: ICoreWebView2 = webview.webview();
+        let pending_link_uri: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        // SAFETY: `core_webview` is a valid ICoreWebView2 COM interface owned by `webview` on the main UI thread.
+        // We register ContextMenuRequested once per WebView and reuse one CreateContextMenuItem per language
+        // (3 total) to stay well below WebView2's 1,000 custom item quota per environment.
+        let setup_res: windows_core::Result<()> = (|| unsafe {
+            let webview2: ICoreWebView2_2 = core_webview.cast()?;
+            let env9: ICoreWebView2Environment9 = webview2.Environment()?.cast()?;
+            let webview11: ICoreWebView2_11 = core_webview.cast()?;
+
+            let create_lang_item = |lang: crate::i18n::Language| -> windows_core::Result<ICoreWebView2ContextMenuItem> {
+                let wide: Vec<u16> = lang
+                    .open_link_in_new_tab()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let item = env9.CreateContextMenuItem(
+                    PCWSTR::from_raw(wide.as_ptr()),
+                    None,
+                    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                )?;
+                let proxy_sel = proxy.clone();
+                let shield_sel = shield.clone();
+                let active_url_sel = active_url.clone();
+                let pending_sel = pending_link_uri.clone();
+                let mut sel_token: i64 = 0;
+                let selected_handler = CustomItemSelectedEventHandler::create(Box::new(move |_sender, _args| {
+                    let link = pending_sel.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(raw_url) = link {
+                        let current_url = active_url_sel.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(target_url) = Self::resolve_new_tab_request(&raw_url, &current_url, &shield_sel) {
+                            let _ = proxy_sel.send_event(BrowserEvent::NewTab(target_url));
+                        }
+                    }
+                    Ok(())
+                }));
+                item.add_CustomItemSelected(&selected_handler, &mut sel_token)?;
+                Ok(item)
+            };
+
+            let item_en = create_lang_item(crate::i18n::Language::English)?;
+            let item_id = create_lang_item(crate::i18n::Language::Indonesian)?;
+            let item_jv = create_lang_item(crate::i18n::Language::Javanese)?;
+
+            let pending_req = pending_link_uri.clone();
+            let lang_req = shared_lang.clone();
+            let mut menu_token: i64 = 0;
+            let menu_handler = ContextMenuRequestedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let target = args.ContextMenuTarget()?;
+                let mut has_link = BOOL::default();
+                target.HasLinkUri(&mut has_link)?;
+                if has_link.as_bool() {
+                    let mut raw_uri = PWSTR::null();
+                    target.LinkUri(&mut raw_uri)?;
+                    let link_uri = take_pwstr(raw_uri);
+                    let trimmed = link_uri.trim().to_string();
+                    if !trimmed.is_empty() {
+                        *pending_req.lock().unwrap_or_else(|e| e.into_inner()) = Some(trimmed);
+                        let lang = *lang_req.lock().unwrap_or_else(|e| e.into_inner());
+                        let item = match lang {
+                            crate::i18n::Language::English => &item_en,
+                            crate::i18n::Language::Indonesian => &item_id,
+                            crate::i18n::Language::Javanese => &item_jv,
+                        };
+                        let items = args.MenuItems()?;
+                        items.InsertValueAtIndex(0, item)?;
+                    } else {
+                        *pending_req.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
+                } else {
+                    *pending_req.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                Ok(())
+            }));
+
+            webview11.add_ContextMenuRequested(&menu_handler, &mut menu_token)?;
+            Ok(())
+        })();
+
+        if let Err(e) = setup_res {
+            warn!("Failed to install WebView2 context menu handler: {}", e);
         }
     }
 
@@ -1119,6 +1277,41 @@ impl BrowserWindow {
                             sendContentIpc('zoom_reset');
                         }
                     }
+                }, true);
+
+                function extractOpenableLink(target) {
+                    if (!target || typeof target.closest !== 'function') return null;
+                    const link = target.closest('a[href]');
+                    if (!link) return null;
+                    const href = link.href;
+                    if (!href || !(href.startsWith('http://') || href.startsWith('https://'))) return null;
+                    return href;
+                }
+
+                document.addEventListener('mousedown', function(e) {
+                    if (!e.isTrusted || e.button !== 1) return;
+                    if (extractOpenableLink(e.target)) {
+                        e.preventDefault();
+                    }
+                }, true);
+
+                document.addEventListener('auxclick', function(e) {
+                    if (!e.isTrusted || e.button !== 1 || e.defaultPrevented) return;
+                    const href = extractOpenableLink(e.target);
+                    if (!href) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    sendContentIpc('new_tab', { url: href });
+                }, true);
+
+                document.addEventListener('click', function(e) {
+                    if (!e.isTrusted || e.defaultPrevented) return;
+                    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+                    const href = extractOpenableLink(e.target);
+                    if (!href) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    sendContentIpc('new_tab', { url: href });
                 }, true);
 
                 // Floating Smart Action Bar on text selection
@@ -1653,6 +1846,27 @@ impl BrowserWindow {
                 if !has_tier3_token {
                     warn!("Security: rejected unauthenticated new_tab IPC");
                     return None;
+                }
+                if let Some(url) = payload.url {
+                    let trimmed = url.trim();
+                    if !trimmed.is_empty() {
+                        let trimmed_lower = trimmed.to_ascii_lowercase();
+                        if is_internal && has_valid_token {
+                            if trimmed_lower.starts_with("golek://")
+                                || trimmed_lower.starts_with("http://")
+                                || trimmed_lower.starts_with("https://")
+                            {
+                                return Some(BrowserEvent::NewTab(url));
+                            }
+                            warn!("Security: blocked disallowed scheme new_tab '{}' even from internal caller", url);
+                            return None;
+                        }
+                        if !Self::is_allowed_external_url(trimmed) {
+                            warn!("Security: blocked privileged or disallowed new_tab to {} from unauthenticated/external origin", url);
+                            return None;
+                        }
+                        return Some(BrowserEvent::NewTab(url));
+                    }
                 }
                 Some(BrowserEvent::NewTab("golek://newtab".into()))
             }
@@ -3214,5 +3428,120 @@ mod tests {
         assert_eq!(t1.len(), 32);
         assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn test_resolve_new_tab_request_security_and_shield() {
+        let shield = Arc::new(Mutex::new(ShieldEngine::new()));
+
+        assert_eq!(
+            BrowserWindow::resolve_new_tab_request(
+                "https://rust-lang.org/learn",
+                "https://example.com",
+                &shield
+            ),
+            Some("https://rust-lang.org/learn".to_string())
+        );
+
+        assert_eq!(
+            BrowserWindow::resolve_new_tab_request(
+                "javascript:alert(1)",
+                "https://example.com",
+                &shield
+            ),
+            None
+        );
+
+        assert_eq!(
+            BrowserWindow::resolve_new_tab_request(
+                "golek://settings",
+                "https://example.com",
+                &shield
+            ),
+            None
+        );
+
+        assert_eq!(
+            BrowserWindow::resolve_new_tab_request(
+                "http://127.0.0.1:8080/admin",
+                "https://example.com",
+                &shield
+            ),
+            None
+        );
+
+        assert_eq!(
+            BrowserWindow::resolve_new_tab_request(
+                "http://golek.localhost/bookmarks",
+                "golek://newtab",
+                &shield
+            ),
+            Some("golek://bookmarks".to_string())
+        );
+
+        // Built-in shield rule blocks ad/tracker URLs in new-tab requests
+        assert_eq!(
+            BrowserWindow::resolve_new_tab_request(
+                "https://doubleclick.net/ad",
+                "https://example.com",
+                &shield
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_ipc_new_tab_with_url_validation() {
+        let secret_token = "secret_admin_tok";
+        let shortcut_token = "shortcut_tok";
+
+        // Shortcut token can open safe external URLs in a new tab
+        let valid_ext = format!(
+            r#"{{"action":"new_tab","url":"https://rust-lang.org","token":"{}"}}"#,
+            shortcut_token
+        );
+        match BrowserWindow::authorize_and_parse_content_ipc_with_tokens(
+            &valid_ext,
+            false,
+            secret_token,
+            Some(shortcut_token),
+        ) {
+            Some(BrowserEvent::NewTab(u)) => assert_eq!(u, "https://rust-lang.org"),
+            other => panic!("Expected NewTab(https://rust-lang.org), got: {:?}", other),
+        }
+
+        // Shortcut token MUST NOT open golek:// or loopback/file URLs even if is_internal=true
+        for forbidden in ["golek://settings", "file:///etc/passwd", "http://127.0.0.1:3000"] {
+            let msg = format!(
+                r#"{{"action":"new_tab","url":"{}","token":"{}"}}"#,
+                forbidden, shortcut_token
+            );
+            assert!(
+                BrowserWindow::authorize_and_parse_content_ipc_with_tokens(
+                    &msg,
+                    true,
+                    secret_token,
+                    Some(shortcut_token)
+                )
+                .is_none(),
+                "Expected shortcut_token new_tab to '{}' to be rejected",
+                forbidden
+            );
+        }
+
+        // Internal page with secret_token may open golek:// in a new tab
+        let valid_internal = format!(
+            r#"{{"action":"new_tab","url":"golek://bookmarks","token":"{}"}}"#,
+            secret_token
+        );
+        match BrowserWindow::authorize_and_parse_content_ipc_with_tokens(
+            &valid_internal,
+            true,
+            secret_token,
+            Some(shortcut_token),
+        ) {
+            Some(BrowserEvent::NewTab(u)) => assert_eq!(u, "golek://bookmarks"),
+            other => panic!("Expected NewTab(golek://bookmarks), got: {:?}", other),
+        }
     }
 }

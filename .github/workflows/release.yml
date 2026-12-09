@@ -1,26 +1,33 @@
-name: SLSA3 Release Provenance
+name: Release & SLSA3 Provenance
 
 on:
-  release:
-    types: [created, published]
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to generate SLSA3 provenance for'
+        description: "Release tag to build and attest (e.g. v0.1.0)"
         required: true
-        default: 'v0.1.0'
+        default: "v0.1.0"
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build & Package Release (Linux & Windows)
+    name: Build, Package & Attest (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
     permissions:
       contents: write
       id-token: write
@@ -31,75 +38,121 @@ jobs:
         id: tag
         shell: bash
         run: |
-          RELEASE_TAG="${{ github.event.release.tag_name || inputs.tag || 'v0.1.0' }}"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            RELEASE_TAG="${{ github.ref_name }}"
+          else
+            RELEASE_TAG="${{ inputs.tag }}"
+          fi
+
+          if [ -z "${RELEASE_TAG}" ]; then
+            echo "Release tag could not be determined."
+            exit 1
+          fi
+
           echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
 
       - name: Install Linux System Dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            pkg-config \
+            patchelf
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build Release Binary
-        run: cargo build --release --locked
+      - name: Install cargo-packager
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager
 
-      - name: Package Linux Distribution Bundle
+      - name: Build Release Binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package Linux Portable & Installers
         if: runner.os == 'Linux'
         shell: bash
         run: |
           RELEASE_TAG="${{ steps.tag.outputs.tag }}"
-          BUNDLE_DIR="golek-${RELEASE_TAG}-linux-x86_64"
+          BUNDLE_DIR="golek-${RELEASE_TAG}-linux-x86_64-portable"
           ARCHIVE_NAME="${BUNDLE_DIR}.tar.gz"
 
           mkdir -p "dist/${BUNDLE_DIR}"
-          cp target/release/golek "dist/${BUNDLE_DIR}/"
-          cp README.md "dist/${BUNDLE_DIR}/"
-          cp LICENSE "dist/${BUNDLE_DIR}/"
-          cp assets/golek.desktop "dist/${BUNDLE_DIR}/"
-          cp assets/golek.svg "dist/${BUNDLE_DIR}/"
+          cp "target/${{ matrix.target }}/release/golek" "dist/${BUNDLE_DIR}/"
+          [ -f README.md ] && cp README.md "dist/${BUNDLE_DIR}/"
+          [ -f LICENSE ] && cp LICENSE "dist/${BUNDLE_DIR}/"
+          [ -f assets/golek.desktop ] && cp assets/golek.desktop "dist/${BUNDLE_DIR}/"
+          [ -f assets/golek.svg ] && cp assets/golek.svg "dist/${BUNDLE_DIR}/"
 
-          cd dist
-          tar -czvf "${ARCHIVE_NAME}" "${BUNDLE_DIR}"
-          sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
-          rm -rf "${BUNDLE_DIR}"
+          (
+            cd dist
+            tar -czvf "${ARCHIVE_NAME}" "${BUNDLE_DIR}"
+            rm -rf "${BUNDLE_DIR}"
+          )
 
-      - name: Package Windows Distribution Bundle
+          cargo packager --release --target ${{ matrix.target }} --out-dir dist
+
+          (
+            cd dist
+            sha256sum * > "SHA256SUMS-linux-x86_64.txt"
+          )
+
+      - name: Package Windows Portable & Installers
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $tag = "${{ steps.tag.outputs.tag }}"
-          $bundleDir = "golek-$tag-windows-x86_64"
+          $bundleDir = "golek-$tag-windows-x86_64-portable"
           $archiveName = "$bundleDir.zip"
 
           New-Item -ItemType Directory -Force -Path "dist\$bundleDir" | Out-Null
-          Copy-Item "target\release\golek.exe" "dist\$bundleDir\"
-          Copy-Item "README.md" "dist\$bundleDir\"
-          Copy-Item "LICENSE" "dist\$bundleDir\"
-          Copy-Item "assets\golek.svg" "dist\$bundleDir\"
+          Copy-Item "target\${{ matrix.target }}\release\golek.exe" "dist\$bundleDir\"
+          if (Test-Path "README.md") { Copy-Item "README.md" "dist\$bundleDir\" }
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" "dist\$bundleDir\" }
+          if (Test-Path "assets\golek.svg") { Copy-Item "assets\golek.svg" "dist\$bundleDir\" }
 
-          Compress-Archive -Path "dist\$bundleDir" -DestinationPath "dist\$archiveName" -Force
-          $hash = (Get-FileHash "dist\$archiveName" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $archiveName" | Out-File -Encoding ascii "dist\$archiveName.sha256"
+          Compress-Archive -Path "dist\$bundleDir\*" -DestinationPath "dist\$archiveName" -Force
           Remove-Item -Recurse -Force "dist\$bundleDir"
 
-      - name: Upload Artifacts to Release
+          cargo packager --release --target ${{ matrix.target }} --out-dir dist
+
+          Get-ChildItem "dist\*" -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          } | Out-File -Encoding ascii "dist\SHA256SUMS-windows-x86_64.txt"
+
+      - name: Ensure GitHub Release Exists & Upload Artifacts
         shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           RELEASE_TAG="${{ steps.tag.outputs.tag }}"
-          gh release upload "${RELEASE_TAG}" dist/* --clobber || true
 
-      - name: Generate GitHub Artifact Attestation
+          if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release create "${RELEASE_TAG}" \
+              --title "${RELEASE_TAG}" \
+              --generate-notes || true
+          fi
+
+          gh release upload "${RELEASE_TAG}" dist/* --clobber
+
+      - name: Generate GitHub Artifact Attestation (SLSA3)
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: 'dist/*'
+          subject-path: "dist/*"

@@ -43,3 +43,10 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[package.metadata.packager]
+product-name = "Golek"
+identifier = "com.mubar3.golek"
+formats = ["nsis", "msi", "deb", "appimage"]
+# Pastikan path icon sesuai dengan folder aset di repo Anda
+# icons = ["assets/icon.png", "assets/icon.ico"]

@@ -106,7 +106,7 @@ jobs:
             rm -rf "${BUNDLE_DIR}"
           )
 
-          cargo packager --release --target ${{ matrix.target }} --out-dir dist
+          cargo packager --release --target ${{ matrix.target }} --formats deb,appimage --out-dir dist
 
           (
             cd dist
@@ -130,7 +130,7 @@ jobs:
           Compress-Archive -Path "dist\$bundleDir\*" -DestinationPath "dist\$archiveName" -Force
           Remove-Item -Recurse -Force "dist\$bundleDir"
 
-          cargo packager --release --target ${{ matrix.target }} --out-dir dist
+          cargo packager --release --target ${{ matrix.target }} --formats nsis,wix --out-dir dist
 
           Get-ChildItem "dist\*" -File | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()

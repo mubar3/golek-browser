@@ -335,14 +335,22 @@ impl BrowserWindow {
         }
     }
 
+    fn stop_slot_media(slot: &ContentSlot) {
+        let _ = slot.webview.evaluate_script(
+            "document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.src='';m.load();}catch(_){}});",
+        );
+    }
+
     fn activate_tab_view(&mut self, tab_id: usize) {
         self.show_active_webview();
-        if !self.dedicated_webviews.contains_key(&tab_id) {
-            if let Some(tab) = self.tab_manager.tab_by_id_mut(tab_id) {
-                tab.restoring_history = true;
-                let tab_url = tab.url.clone();
-                Self::load_slot_url(&self.shared_content, &tab_url);
-            }
+        if self.dedicated_webviews.contains_key(&tab_id) {
+            // Unload shared_content so a previously active non-keep-alive tab cannot keep playing audio hidden behind a dedicated tab.
+            Self::stop_slot_media(&self.shared_content);
+            Self::load_slot_url(&self.shared_content, "golek://newtab");
+        } else if let Some(tab) = self.tab_manager.tab_by_id_mut(tab_id) {
+            tab.restoring_history = true;
+            let tab_url = tab.url.clone();
+            Self::load_slot_url(&self.shared_content, &tab_url);
         }
     }
 
@@ -424,6 +432,12 @@ impl BrowserWindow {
 
     fn drop_dedicated_slot(&mut self, tab_id: usize) {
         if let Some(slot) = self.dedicated_webviews.remove(&tab_id) {
+            Self::stop_slot_media(&slot);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = slot.webview.set_visible(false);
+            }
+            Self::load_slot_url(&slot, "golek://newtab");
             #[cfg(target_os = "linux")]
             {
                 if let Some(child) = self.content_stack.child_by_name(&slot.stack_name) {

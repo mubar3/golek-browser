@@ -27,7 +27,7 @@ use wry::WebViewBuilderExtUnix;
 #[cfg(target_os = "windows")]
 use muda::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 #[cfg(target_os = "windows")]
-use tao::platform::windows::WindowExtWindows;
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 #[cfg(target_os = "windows")]
 use webview2_com::{
     take_pwstr, ContainsFullScreenElementChangedEventHandler, ContextMenuRequestedEventHandler,
@@ -1014,6 +1014,64 @@ impl BrowserWindow {
             }
         }
     }
+    /// Decodes the embedded PNG application icon into a cross-platform `tao::window::Icon`.
+    fn load_window_icon() -> Option<tao::window::Icon> {
+        const ICON_BYTES: &[u8] = include_bytes!("../../assets/golek.png");
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(ICON_BYTES));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+        let mut reader = match decoder.read_info() {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("Failed to read embedded window icon PNG header: {}", e);
+                return None;
+            }
+        };
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = match reader.next_frame(&mut buf) {
+            Ok(i) => i,
+            Err(e) => {
+                warn!("Failed to decode embedded window icon PNG frame: {}", e);
+                return None;
+            }
+        };
+        let bytes = &buf[..info.buffer_size()];
+        let rgba = match info.color_type {
+            png::ColorType::Rgba => bytes.to_vec(),
+            png::ColorType::Rgb => {
+                let mut out = Vec::with_capacity((bytes.len() / 3) * 4);
+                for chunk in bytes.chunks_exact(3) {
+                    out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+                }
+                out
+            }
+            png::ColorType::GrayscaleAlpha => {
+                let mut out = Vec::with_capacity(bytes.len() * 2);
+                for chunk in bytes.chunks_exact(2) {
+                    out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+                }
+                out
+            }
+            png::ColorType::Grayscale => {
+                let mut out = Vec::with_capacity(bytes.len() * 4);
+                for &g in bytes {
+                    out.extend_from_slice(&[g, g, g, 255]);
+                }
+                out
+            }
+            other => {
+                warn!("Unsupported window icon PNG color type: {:?}", other);
+                return None;
+            }
+        };
+        match tao::window::Icon::from_rgba(rgba, info.width, info.height) {
+            Ok(icon) => Some(icon),
+            Err(e) => {
+                warn!("Failed to construct window icon from RGBA: {}", e);
+                None
+            }
+        }
+    }
+
     pub fn new(
         event_loop: &EventLoopWindowTarget<BrowserEvent>,
         proxy: EventLoopProxy<BrowserEvent>,
@@ -1022,12 +1080,16 @@ impl BrowserWindow {
         storage: StorageEngine,
         initial_target_url: Option<String>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let window = WindowBuilder::new()
+        let window_icon = Self::load_window_icon();
+        let window_builder = WindowBuilder::new()
             .with_title("Golek Browser")
             .with_inner_size(LogicalSize::new(1280.0, 800.0))
             .with_min_inner_size(LogicalSize::new(450.0, 350.0))
             .with_decorations(config.decorations_visible)
-            .build(event_loop)?;
+            .with_window_icon(window_icon.clone());
+        #[cfg(target_os = "windows")]
+        let window_builder = window_builder.with_taskbar_icon(window_icon);
+        let window = window_builder.build(event_loop)?;
 
         let initial_url = initial_target_url.unwrap_or_else(|| config.homepage.clone());
         info!("Launching Golek Browser webview with initial homepage: {}", initial_url);

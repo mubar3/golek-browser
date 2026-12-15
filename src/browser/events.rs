@@ -38,6 +38,7 @@ pub enum BrowserEvent {
     OpenTabContextMenu(usize, Option<(i32, i32)>),
     OpenShieldMenu,
     ToggleFullscreen,
+    SetContentFullscreen(bool),
     ImportData(String),
     OpenGemini,
     SummarizePage,

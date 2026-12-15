@@ -30,7 +30,8 @@ use muda::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenu
 use tao::platform::windows::WindowExtWindows;
 #[cfg(target_os = "windows")]
 use webview2_com::{
-    take_pwstr, ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
+    take_pwstr, ContainsFullScreenElementChangedEventHandler, ContextMenuRequestedEventHandler,
+    CustomItemSelectedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, ICoreWebView2, ICoreWebView2_11,
         ICoreWebView2_2, ICoreWebView2ContextMenuItem, ICoreWebView2Environment9,
@@ -70,6 +71,7 @@ pub struct BrowserWindow {
     pub config: BrowserConfig,
     pub zoom_level: f64,
     pub is_fullscreen: bool,
+    pub is_content_fullscreen: bool,
     pub decorations_enabled: bool,
     pub show_window_controls: bool,
     pub show_tab_close_buttons: bool,
@@ -343,6 +345,7 @@ impl BrowserWindow {
 
     fn activate_tab_view(&mut self, tab_id: usize) {
         self.show_active_webview();
+        self.sync_content_fullscreen_from_active_webview();
         if self.dedicated_webviews.contains_key(&tab_id) {
             // Unload shared_content so a previously active non-keep-alive tab cannot keep playing audio hidden behind a dedicated tab.
             Self::stop_slot_media(&self.shared_content);
@@ -776,13 +779,16 @@ impl BrowserWindow {
                 .with_visible(visible)
                 .build_as_child(window)?;
             #[cfg(target_os = "windows")]
-            Self::install_windows_context_menu_new_tab(
-                &webview,
-                proxy.clone(),
-                shield.clone(),
-                active_url.clone(),
-                shared_lang.clone(),
-            );
+            {
+                Self::install_windows_context_menu_new_tab(
+                    &webview,
+                    proxy.clone(),
+                    shield.clone(),
+                    active_url.clone(),
+                    shared_lang.clone(),
+                );
+                Self::install_windows_fullscreen_handler(&webview, proxy.clone());
+            }
             Ok(ContentSlot {
                 webview,
                 active_url,
@@ -888,6 +894,36 @@ impl BrowserWindow {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn install_windows_fullscreen_handler(
+        webview: &WebView,
+        proxy: EventLoopProxy<BrowserEvent>,
+    ) {
+        let core_webview: ICoreWebView2 = webview.webview();
+        // SAFETY: `core_webview` is a valid ICoreWebView2 COM interface owned by `webview` on the main UI thread.
+        let mut fs_token: i64 = 0;
+        let fs_handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(
+            move |sender, _args| {
+                if let Some(wv) = sender {
+                    let mut is_fs = BOOL::default();
+                    // SAFETY: `wv` is a valid ICoreWebView2 COM interface passed by WebView2.
+                    if unsafe { wv.ContainsFullScreenElement(&mut is_fs) }.is_ok() {
+                        let _ = proxy
+                            .send_event(BrowserEvent::SetContentFullscreen(is_fs.as_bool()));
+                    }
+                }
+                Ok(())
+            },
+        ));
+        let setup_res: windows_core::Result<()> = unsafe {
+            core_webview.add_ContainsFullScreenElementChanged(&fs_handler, &mut fs_token)
+        };
+
+        if let Err(e) = setup_res {
+            warn!("Failed to install WebView2 fullscreen handler: {}", e);
+        }
+    }
+
     fn spawn_content_slot(
         &mut self,
         initial_url: &str,
@@ -930,14 +966,51 @@ impl BrowserWindow {
                 position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(),
                 size: wry::dpi::LogicalSize::new(width, TOOLBAR_HEIGHT).into(),
             };
+            let (content_y, content_height) = if self.is_content_fullscreen {
+                (0.0, height.max(1.0))
+            } else {
+                (TOOLBAR_HEIGHT, (height - TOOLBAR_HEIGHT).max(1.0))
+            };
             let content_bounds = wry::Rect {
-                position: wry::dpi::LogicalPosition::new(0.0, TOOLBAR_HEIGHT).into(),
-                size: wry::dpi::LogicalSize::new(width, (height - TOOLBAR_HEIGHT).max(1.0)).into(),
+                position: wry::dpi::LogicalPosition::new(0.0, content_y).into(),
+                size: wry::dpi::LogicalSize::new(width, content_height).into(),
             };
             let _ = self.toolbar_webview.set_bounds(toolbar_bounds);
             let _ = self.shared_content.webview.set_bounds(content_bounds);
             for slot in self.dedicated_webviews.values() {
                 let _ = slot.webview.set_bounds(content_bounds);
+            }
+        }
+    }
+
+    fn apply_fullscreen_state(&self) {
+        let should_be_fullscreen = self.is_fullscreen || self.is_content_fullscreen;
+        let mode = if should_be_fullscreen {
+            Some(tao::window::Fullscreen::Borderless(None))
+        } else {
+            None
+        };
+        self.window.set_fullscreen(mode);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self
+                .toolbar_webview
+                .set_visible(!self.is_content_fullscreen);
+        }
+        self.update_webview_bounds();
+    }
+
+    fn sync_content_fullscreen_from_active_webview(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            let core_webview: ICoreWebView2 = self.active_slot().webview.webview();
+            let mut is_fs = BOOL::default();
+            // SAFETY: `core_webview` is a valid ICoreWebView2 COM interface on the UI thread.
+            let active_fs = unsafe { core_webview.ContainsFullScreenElement(&mut is_fs) }.is_ok()
+                && is_fs.as_bool();
+            if self.is_content_fullscreen != active_fs {
+                self.is_content_fullscreen = active_fs;
+                self.apply_fullscreen_state();
             }
         }
     }
@@ -1644,6 +1717,7 @@ impl BrowserWindow {
             config,
             zoom_level: 1.0,
             is_fullscreen: false,
+            is_content_fullscreen: false,
             current_language,
             shared_lang,
             secret_token,
@@ -2317,14 +2391,12 @@ impl BrowserWindow {
             }
             BrowserEvent::ToggleFullscreen => {
                 self.is_fullscreen = !self.is_fullscreen;
-                let mode = if self.is_fullscreen {
-                    Some(tao::window::Fullscreen::Borderless(None))
-                } else {
-                    None
-                };
-                self.window.set_fullscreen(mode);
-                self.update_webview_bounds();
+                self.apply_fullscreen_state();
                 info!("Fullscreen toggled to: {}", self.is_fullscreen);
+            }
+            BrowserEvent::SetContentFullscreen(_enabled) => {
+                self.sync_content_fullscreen_from_active_webview();
+                info!("Content fullscreen synced to: {}", self.is_content_fullscreen);
             }
             BrowserEvent::OpenMenu => {
                 #[cfg(target_os = "linux")]

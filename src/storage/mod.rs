@@ -542,22 +542,66 @@ impl StorageEngine {
 
     pub fn normalize_credential_domain(raw: &str) -> String {
         let trimmed = raw.trim();
-        let host = if let Ok(parsed) = url::Url::parse(trimmed) {
-            parsed.host_str().unwrap_or(trimmed).to_string()
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            if let Some(host_str) = parsed.host_str() {
+                let host = host_str
+                    .trim_start_matches("*.")
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                if host.is_empty() {
+                    return String::new();
+                }
+                return match parsed.port() {
+                    Some(port) => format!("{}:{}", host, port),
+                    None => host,
+                };
+            }
+        }
+
+        let authority = trimmed
+            .trim_start_matches("*.")
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim();
+
+        let (host_part, port_part) = if let Some(rest) = authority.strip_prefix('[') {
+            if let Some(end_bracket) = rest.find(']') {
+                let ipv6 = &authority[..=end_bracket + 1];
+                let after = &rest[end_bracket + 1..];
+                let port = after
+                    .strip_prefix(':')
+                    .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok());
+                (ipv6, port)
+            } else {
+                (authority, None)
+            }
+        } else if authority.matches(':').count() == 1 {
+            if let Some((h, p)) = authority.split_once(':') {
+                let valid_port =
+                    !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok();
+                (h, if valid_port { Some(p) } else { None })
+            } else {
+                (authority, None)
+            }
         } else {
-            trimmed
-                .trim_start_matches("*.")
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or("")
-                .split(':')
-                .next()
-                .unwrap_or("")
-                .to_string()
+            (authority, None)
         };
-        host.trim_start_matches("*.")
+
+        let host = host_part
+            .trim_start_matches("*.")
             .trim_end_matches('.')
-            .to_ascii_lowercase()
+            .to_ascii_lowercase();
+        if host.is_empty() {
+            return String::new();
+        }
+        match port_part {
+            Some(port) => format!("{}:{}", host, port),
+            None => host,
+        }
     }
 
     pub fn save_credential(
@@ -857,5 +901,67 @@ mod tests {
         assert_eq!(pin_creds.len(), 1);
         assert_eq!(pin_creds[0].username, "");
         assert_eq!(pin_creds[0].password, "482910");
+    }
+
+    #[test]
+    fn test_credentials_different_ports_same_domain_or_ip() {
+        let storage = StorageEngine::new_in_memory().unwrap();
+
+        // Save different passwords for the same IP on different ports
+        storage
+            .save_credential("http://192.168.1.10:8080/login", "admin", "pass-8080", false)
+            .unwrap();
+        storage
+            .save_credential("http://192.168.1.10:9000/login", "admin", "pass-9000", false)
+            .unwrap();
+        storage
+            .save_credential("http://192.168.1.10/login", "admin", "pass-default", false)
+            .unwrap();
+
+        let p8080 = storage.find_credentials_for_host("http://192.168.1.10:8080/dashboard").unwrap();
+        assert_eq!(p8080.len(), 1);
+        assert_eq!(p8080[0].domain, "192.168.1.10:8080");
+        assert_eq!(p8080[0].password, "pass-8080");
+
+        let p9000 = storage.find_credentials_for_host("192.168.1.10:9000").unwrap();
+        assert_eq!(p9000.len(), 1);
+        assert_eq!(p9000[0].domain, "192.168.1.10:9000");
+        assert_eq!(p9000[0].password, "pass-9000");
+
+        let p_def = storage.find_credentials_for_host("http://192.168.1.10:80/").unwrap();
+        assert_eq!(p_def.len(), 1);
+        assert_eq!(p_def[0].domain, "192.168.1.10");
+        assert_eq!(p_def[0].password, "pass-default");
+
+        // Unsaved port on same IP must not match any of the above
+        assert!(storage.find_credentials_for_host("192.168.1.10:3000").unwrap().is_empty());
+
+        // Localhost and IPv6 with ports
+        storage
+            .save_credential("localhost:3000", "dev", "dev-3000", false)
+            .unwrap();
+        storage
+            .save_credential("http://[::1]:8081/auth", "v6", "v6-pass", false)
+            .unwrap();
+        assert_eq!(
+            storage.find_credentials_for_host("http://localhost:3000/app").unwrap()[0].password,
+            "dev-3000"
+        );
+        assert!(storage.find_credentials_for_host("localhost:4000").unwrap().is_empty());
+        assert_eq!(
+            storage.find_credentials_for_host("[::1]:8081").unwrap()[0].password,
+            "v6-pass"
+        );
+
+        // Subdomain matching respects port
+        storage
+            .save_credential("https://example.com:8443", "user", "sub-8443", true)
+            .unwrap();
+        assert_eq!(
+            storage.find_credentials_for_host("https://app.example.com:8443").unwrap().len(),
+            1
+        );
+        assert!(storage.find_credentials_for_host("https://app.example.com:9443").unwrap().is_empty());
+        assert!(storage.find_credentials_for_host("https://app.example.com").unwrap().is_empty());
     }
 }

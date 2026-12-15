@@ -1587,7 +1587,7 @@ impl BrowserWindow {
                         const fields = findLoginFields(e.target);
                         if (!fields || !fields.passInput.value) return;
                         const username = fields.userInput ? fields.userInput.value.trim() : '';
-                        showSavePrompt(location.hostname, username, fields.passInput.value);
+                        showSavePrompt(location.host, username, fields.passInput.value);
                     }, true);
 
                     document.addEventListener('keydown', function(e) {
@@ -1598,7 +1598,7 @@ impl BrowserWindow {
                         if (!isSecret || !target.value) return;
                         const fields = findLoginFields(target.form || document);
                         const username = (fields && fields.userInput) ? fields.userInput.value.trim() : '';
-                        showSavePrompt(location.hostname, username, target.value);
+                        showSavePrompt(location.host, username, target.value);
                     }, true);
 
                     window.__golekOfferAutofill = function(creds) {

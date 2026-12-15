@@ -1837,7 +1837,7 @@ impl InternalPages {
             Language::English => (
                 "Saved Passwords",
                 "Save login credentials for an exact domain/subdomain or enable subdomain matching (*.domain.com).",
-                "Domain or subdomain (e.g. app.example.com or example.com)",
+                "Domain or host:port (e.g. app.example.com, example.com, or 192.168.1.1:8080)",
                 "Username or email",
                 "Password",
                 "Include all subdomains (*.domain)",
@@ -1853,7 +1853,7 @@ impl InternalPages {
             Language::Indonesian => (
                 "Kata Sandi Tersimpan",
                 "Simpan kredensial login untuk domain/subdomain tertentu atau aktifkan pencocokan subdomain (*.domain.com).",
-                "Domain atau subdomain (mis. app.example.com atau example.com)",
+                "Domain atau host:port (mis. app.example.com, example.com, atau 192.168.1.1:8080)",
                 "Nama pengguna atau email",
                 "Kata sandi",
                 "Sertakan semua subdomain (*.domain)",
@@ -1869,7 +1869,7 @@ impl InternalPages {
             Language::Javanese => (
                 "Tembung Sandi Disimpen",
                 "Simpen kredensial login kanggo domain/subdomain tartamtu utawa aktifake subdomain (*.domain.com).",
-                "Domain utawa subdomain (contone app.example.com utawa example.com)",
+                "Domain utawa host:port (contone app.example.com, example.com, utawa 192.168.1.1:8080)",
                 "Jeneng panganggo utawa email",
                 "Tembung sandi",
                 "Kalebu kabeh subdomain (*.domain)",
